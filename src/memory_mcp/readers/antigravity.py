@@ -1,0 +1,345 @@
+"""Incremental reader for Antigravity Desktop & agy CLI transcripts (~/.gemini/antigravity/brain)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from memory_mcp.db import MemoryDB
+from memory_mcp.models import (
+    FileRecord,
+    MessageRecord,
+    SessionRecord,
+    SyncStats,
+    WatermarkRecord,
+)
+from memory_mcp.readers.claude_code import parse_timestamp
+
+SOURCE_NAME = "antigravity"
+
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>")
+_META_BLOCK_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>"
+)
+
+
+def _clean_user_input(raw: str) -> str:
+    match = _USER_REQUEST_RE.search(raw)
+    if match:
+        return match.group(1).strip()
+    return _META_BLOCK_RE.sub("", raw).strip()
+
+_TOOL_ACTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "write_file": ("write", ("Path", "TargetFile", "file_path", "path")),
+    "write_to_file": ("write", ("TargetFile", "Path", "file_path", "path")),
+    "edit_file": ("edit", ("Path", "TargetFile", "file_path", "path")),
+    "replace_file_content": ("edit", ("TargetFile", "Path", "file_path", "path")),
+    "multi_replace_file_content": ("edit", ("TargetFile", "Path", "file_path", "path")),
+    "read_file": ("read", ("Path", "AbsolutePath", "File", "file_path", "path")),
+    "view_file": ("read", ("AbsolutePath", "Path", "File", "file_path", "path")),
+    "view_file_outline": ("read", ("AbsolutePath", "Path", "file_path", "path")),
+    "view_code_item": ("read", ("File", "AbsolutePath", "Path", "file_path", "path")),
+    "grep_search": ("reference", ("SearchPath", "path")),
+    "find_by_name": ("reference", ("SearchDirectory", "path")),
+    "list_dir": ("reference", ("DirectoryPath", "path")),
+}
+
+_SHALLOW_ROOTS = frozenset({"/", "/home", "/mnt", "/tmp", "/var", "/usr", "/etc", "/opt"})
+_SYSTEM_PREFIXES = ("/var/", "/etc/", "/usr/", "/proc/", "/sys/", "/dev/", "/tmp/")
+
+
+def _is_internal_antigravity_file(raw_path: str, antigravity_dir: Path) -> bool:
+    normalized = raw_path.replace("\\", "/")
+    root = str(antigravity_dir).replace("\\", "/").rstrip("/")
+    if normalized.startswith(f"{root}/brain/"):
+        return True
+    if "/.gemini/antigravity/brain/" in normalized:
+        return True
+    if "/.system_generated/" in normalized:
+        return True
+    if normalized.startswith("/tmp/"):
+        return True
+    return False
+
+
+def _derive_fallback_title(text: str, max_len: int = 100) -> str | None:
+    single_line = " ".join(text.split())
+    if not single_line:
+        return None
+    if len(single_line) <= max_len:
+        return single_line
+    return single_line[: max_len - 3].rstrip() + "..."
+
+
+def _infer_cwd(files: list[FileRecord]) -> str | None:
+    candidates: list[tuple[str, int]] = []
+    for rec in files:
+        norm = rec.path.replace("\\", "/")
+        if not norm.startswith("/") or norm.startswith(_SYSTEM_PREFIXES):
+            continue
+        parent = str(Path(norm).parent)
+        if parent and parent not in _SHALLOW_ROOTS:
+            weight = 3 if rec.action in ("write", "edit") else 1
+            candidates.append((parent, weight))
+    if not candidates:
+        return None
+
+    # Group by top-3 path segments (e.g. /mnt/d/devspace) so an occasional external
+    # read (like a Desktop cheatsheet) does not collapse commonpath to '/'.
+    clusters: dict[tuple[str, ...], list[tuple[str, int]]] = {}
+    for parent, weight in candidates:
+        parts = tuple(p for p in parent.split("/") if p)
+        key = parts[:3] if len(parts) >= 3 else parts
+        clusters.setdefault(key, []).append((parent, weight))
+
+    best_cluster = max(
+        clusters.values(),
+        key=lambda items: (sum(w for _, w in items), len(items)),
+    )
+    try:
+        common = os.path.commonpath([parent for parent, _ in best_cluster])
+    except ValueError:
+        return None
+    if common in _SHALLOW_ROOTS:
+        return None
+    parts = [p for p in common.split("/") if p]
+    if len(parts) < 3 and parts[0] in ("home", "mnt", "Users"):
+        return None
+    return common
+
+
+def _extract_tool_files(tool_calls: Any, antigravity_dir: Path) -> list[FileRecord]:
+    if not isinstance(tool_calls, list):
+        return []
+    files: list[FileRecord] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        name = str(tc.get("name") or "")
+        if name not in _TOOL_ACTIONS:
+            continue
+        args = tc.get("args")
+        if not isinstance(args, dict):
+            args = tc.get("arguments")
+        if not isinstance(args, dict):
+            continue
+        action, keys = _TOOL_ACTIONS[name]
+        for key in keys:
+            raw_path = args.get(key)
+            if isinstance(raw_path, str) and raw_path.strip():
+                cleaned = raw_path.strip()
+                if not _is_internal_antigravity_file(cleaned, antigravity_dir):
+                    files.append(FileRecord(path=cleaned, action=action))
+                break
+    return files
+
+
+def _iter_transcript_files(antigravity_dir: Path) -> list[tuple[str, Path]]:
+    brain_dir = antigravity_dir / "brain"
+    if not brain_dir.is_dir():
+        return []
+
+    found: list[tuple[str, Path]] = []
+    for conv_dir in sorted(brain_dir.iterdir()):
+        if not conv_dir.is_dir() or conv_dir.name.startswith("."):
+            continue
+        logs_dir = conv_dir / ".system_generated" / "logs"
+        full_path = logs_dir / "transcript_full.jsonl"
+        compact_path = logs_dir / "transcript.jsonl"
+        if full_path.is_file():
+            found.append((conv_dir.name, full_path))
+        elif compact_path.is_file():
+            found.append((conv_dir.name, compact_path))
+    return found
+
+
+def sync_antigravity(
+    db: MemoryDB, antigravity_dir: Path, *, rebuild: bool = False
+) -> SyncStats:
+    """Incrementally index Antigravity transcript JSONL files into MemoryDB."""
+    stats = SyncStats(source=SOURCE_NAME)
+    entries = _iter_transcript_files(antigravity_dir)
+    now = int(time.time())
+
+    for conversation_id, path in entries:
+        stats.scanned += 1
+        source_key = f"{SOURCE_NAME}:{path}"
+        try:
+            st = path.stat()
+        except OSError as exc:
+            stats.errors.append(f"stat failed for {path}: {exc}")
+            continue
+
+        wm = None if rebuild else db.get_watermark(source_key)
+        if (
+            wm is not None
+            and wm.last_error is None
+            and wm.inode == st.st_ino
+            and wm.file_size == st.st_size
+            and wm.mtime_ns == st.st_mtime_ns
+            and wm.byte_offset == st.st_size
+        ):
+            stats.skipped += 1
+            continue
+
+        if (
+            wm is None
+            or wm.inode != st.st_ino
+            or wm.byte_offset is None
+            or st.st_size < wm.byte_offset
+        ):
+            start_offset = 0
+            replace_messages = True
+        else:
+            start_offset = wm.byte_offset
+            replace_messages = False
+
+        try:
+            written, new_offset = _ingest_transcript(
+                db=db,
+                conversation_id=conversation_id,
+                path=path,
+                antigravity_dir=antigravity_dir,
+                start_offset=start_offset,
+                replace_messages=replace_messages,
+                mtime_sec=int(st.st_mtime),
+            )
+            db.set_watermark(
+                WatermarkRecord(
+                    source_key=source_key,
+                    cursor_type="jsonl_offset",
+                    inode=st.st_ino,
+                    file_size=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    byte_offset=new_offset,
+                    last_error=None,
+                    updated_at=now,
+                )
+            )
+            if written > 0 or new_offset != start_offset:
+                stats.updated += 1
+                stats.messages_added += written
+            else:
+                stats.skipped += 1
+        except Exception as exc:  # noqa: BLE001
+            stats.errors.append(f"{path}: {exc}")
+            db.set_watermark(
+                WatermarkRecord(
+                    source_key=source_key,
+                    cursor_type="jsonl_offset",
+                    inode=st.st_ino,
+                    file_size=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    byte_offset=start_offset,
+                    last_error=str(exc),
+                    updated_at=now,
+                )
+            )
+
+    return stats
+
+
+def _ingest_transcript(
+    *,
+    db: MemoryDB,
+    conversation_id: str,
+    path: Path,
+    antigravity_dir: Path,
+    start_offset: int,
+    replace_messages: bool,
+    mtime_sec: int,
+) -> tuple[int, int]:
+    fallback_title: str | None = None
+    created_at: int | None = None
+    updated_at: int | None = None
+    messages: list[MessageRecord] = []
+    files_touched: list[FileRecord] = []
+
+    current_offset = start_offset
+    with path.open("rb") as fh:
+        if start_offset > 0:
+            fh.seek(start_offset)
+
+        while True:
+            line_start = fh.tell()
+            raw_line = fh.readline()
+            if not raw_line:
+                break
+
+            has_newline = raw_line.endswith(b"\n")
+            stripped = raw_line.strip()
+            if not stripped:
+                current_offset = fh.tell()
+                continue
+
+            try:
+                entry = json.loads(stripped.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                if not has_newline:
+                    current_offset = line_start
+                    break
+                current_offset = fh.tell()
+                continue
+
+            current_offset = fh.tell()
+            if not isinstance(entry, dict):
+                continue
+
+            ts = parse_timestamp(entry.get("created_at"))
+            if ts is not None:
+                if created_at is None or ts < created_at:
+                    created_at = ts
+                if updated_at is None or ts > updated_at:
+                    updated_at = ts
+
+            step_type = entry.get("type")
+            source = str(entry.get("source") or "")
+
+            if step_type == "USER_INPUT" and source != "SYSTEM":
+                content = entry.get("content")
+                if isinstance(content, str):
+                    text = _clean_user_input(content)
+                    if text:
+                        messages.append(MessageRecord(role="user", content=text, created_at=ts))
+                        if fallback_title is None:
+                            fallback_title = _derive_fallback_title(text)
+
+            elif step_type == "PLANNER_RESPONSE":
+                extracted_files = _extract_tool_files(entry.get("tool_calls"), antigravity_dir)
+                if extracted_files:
+                    files_touched.extend(extracted_files)
+                content = entry.get("content")
+                if isinstance(content, str) and content.strip():
+                    messages.append(
+                        MessageRecord(role="assistant", content=content.strip(), created_at=ts)
+                    )
+
+    if not messages and not files_touched:
+        return 0, current_offset
+
+    session = SessionRecord(
+        session_key=f"{SOURCE_NAME}:{conversation_id}",
+        source=SOURCE_NAME,
+        external_id=conversation_id,
+        title=fallback_title,
+        cwd=_infer_cwd(files_touched),
+        git_branch=None,
+        url=f"conversation://{conversation_id}",
+        resume_cmd=None,
+        source_path=str(path),
+        created_at=created_at or mtime_sec,
+        updated_at=updated_at or mtime_sec,
+    )
+
+    written = db.upsert_session(
+        session,
+        messages,
+        files_touched,
+        replace_messages=replace_messages,
+        overwrite_title=replace_messages,
+    )
+    return written, current_offset
