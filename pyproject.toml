@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memory-mcp"
+version = "0.1.0"
+description = "Local-first AI session indexer, CLI searcher and stdio MCP server"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+aisearch = "memory_mcp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
