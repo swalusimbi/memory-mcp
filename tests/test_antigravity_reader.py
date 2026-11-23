@@ -1,0 +1,201 @@
+"""Unit tests for the incremental Antigravity transcript reader."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from memory_mcp.db import MemoryDB
+from memory_mcp.readers.antigravity import sync_antigravity
+
+
+class AntigravityReaderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.ag_dir = self.tmp_path / "antigravity"
+        self.db = MemoryDB(self.tmp_path / "memory.sqlite")
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _write_conv(
+        self, conv_id: str, lines: list[dict], *, filename: str = "transcript_full.jsonl"
+    ) -> Path:
+        logs_dir = self.ag_dir / "brain" / conv_id / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        path = logs_dir / filename
+        path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+        return path
+
+    def test_prefers_full_transcript_extracts_files_and_infers_cwd(self) -> None:
+        conv_id = "conv-uuid-001"
+        # Compact file has truncated content; full file should win
+        self._write_conv(
+            conv_id,
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-11-20T10:00:00Z",
+                    "content": "TRUNCATED_COMPACT_ONLY",
+                }
+            ],
+            filename="transcript.jsonl",
+        )
+        self._write_conv(
+            conv_id,
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-11-20T10:00:00Z",
+                    "content": (
+                        "<USER_REQUEST>\nDebug the webhook signature verification in payments.py\n"
+                        "</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-20\n"
+                        "</ADDITIONAL_METADATA>"
+                    ),
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-20T10:00:05Z",
+                    "tool_calls": [
+                        {
+                            "name": "read_file",
+                            "args": {"Path": "/mnt/d/work/shop/src/payments.py"},
+                        },
+                        {
+                            "name": "read_file",
+                            "args": {"Path": "/var/lib/dpkg/info/google-chrome-stable.list"},
+                        },
+                        {
+                            "name": "read_file",
+                            "args": {"Path": "/home/revlis/Desktop/notes.txt"},
+                        },
+                        {
+                            "name": "write_file",
+                            "args": {
+                                "Path": f"{self.ag_dir}/brain/{conv_id}/plan.md"
+                            },
+                        },
+                        {
+                            "name": "write_file",
+                            "args": {"Path": "/tmp/scratch.txt"},
+                        },
+                    ],
+                },
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "created_at": "2026-11-20T10:00:06Z",
+                    "content": "RAW_TOOL_RESULT_NOISE_999",
+                },
+                {
+                    "step_index": 3,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-11-20T10:00:07Z",
+                    "content": "SYSTEM_NOISE_888",
+                },
+                {
+                    "step_index": 4,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-20T10:00:15Z",
+                    "content": "Fixed HMAC digest comparison using hmac.compare_digest.",
+                    "tool_calls": [
+                        {
+                            "name": "edit_file",
+                            "args": {"Path": "/mnt/d/work/shop/src/payments.py"},
+                        },
+                        {
+                            "name": "write_file",
+                            "args": {"Path": "/mnt/d/work/shop/tests/test_payments.py"},
+                        },
+                    ],
+                },
+            ],
+            filename="transcript_full.jsonl",
+        )
+
+        stats = sync_antigravity(self.db, self.ag_dir)
+        self.assertEqual(stats.scanned, 1)
+        self.assertEqual(stats.updated, 1)
+        self.assertEqual(stats.messages_added, 2)
+        self.assertEqual(stats.errors, [])
+        self.db.check_fts_integrity()
+
+        # Compact file was not used; generic/system noise excluded
+        self.assertEqual(self.db.search_sessions("TRUNCATED_COMPACT_ONLY"), [])
+        self.assertEqual(self.db.search_sessions("RAW_TOOL_RESULT_NOISE_999"), [])
+        self.assertEqual(self.db.search_sessions("SYSTEM_NOISE_888"), [])
+
+        transcript = self.db.get_session_transcript(f"antigravity:{conv_id}")
+        assert transcript is not None
+        self.assertEqual(transcript.session.url, f"conversation://{conv_id}")
+        self.assertIsNone(transcript.session.resume_cmd)
+        self.assertEqual(transcript.session.cwd, "/mnt/d/work/shop")
+        self.assertEqual(
+            transcript.session.title,
+            "Debug the webhook signature verification in payments.py",
+        )
+        file_pairs = {(f["path"], f["action"]) for f in transcript.files_touched}
+        self.assertIn(("/mnt/d/work/shop/src/payments.py", "read"), file_pairs)
+        self.assertIn(("/mnt/d/work/shop/src/payments.py", "edit"), file_pairs)
+        self.assertIn(("/mnt/d/work/shop/tests/test_payments.py", "write"), file_pairs)
+
+        # Second sync skips unchanged transcript
+        stats2 = sync_antigravity(self.db, self.ag_dir)
+        self.assertEqual(stats2.updated, 0)
+        self.assertEqual(stats2.skipped, 1)
+
+    def test_falls_back_to_compact_and_handles_incremental_append(self) -> None:
+        conv_id = "conv-uuid-002"
+        path = self._write_conv(
+            conv_id,
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-11-21T08:00:00Z",
+                    "content": "Set up nginx gzip rules",
+                }
+            ],
+            filename="transcript.jsonl",
+        )
+        stats = sync_antigravity(self.db, self.ag_dir)
+        self.assertEqual(stats.updated, 1)
+        self.assertEqual(stats.messages_added, 1)
+
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-11-21T08:00:10Z",
+                        "content": "Enabled brotli and gzip_comp_level 6.",
+                    }
+                )
+                + "\n"
+            )
+
+        stats2 = sync_antigravity(self.db, self.ag_dir)
+        self.assertEqual(stats2.updated, 1)
+        self.assertEqual(stats2.messages_added, 1)
+        self.db.check_fts_integrity()
+        self.assertEqual(len(self.db.search_sessions("brotli")), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,7 +6,7 @@ Implemented in Python 3.12+ with zero third-party runtime dependencies.
 
 ## Supported Sources
 
-- **Local disk (automatic incremental indexing):** Claude Code (implemented), Codex CLI/Desktop (Phase 2) and Antigravity CLI/Desktop (Phase 2)
+- **Local disk (automatic incremental indexing):** Claude Code, Codex CLI/Desktop and Antigravity CLI/Desktop
 - **Web exports & browser sync:** ChatGPT, Claude Web and Gemini Web (Phases 3 & 4)
 
 ## Quick Start
@@ -21,7 +21,7 @@ PYTHONPATH=src python3 -m memory_mcp show claude_code:<session-id> --tail
 PYTHONPATH=src python3 -m memory_mcp status
 ```
 
-Or install the `aisearch` CLI entrypoint in editable mode:
+Or install both entrypoints (`aisearch` and `memory-mcp`) in editable mode:
 
 ```bash
 pip install --no-build-isolation -e .
@@ -29,10 +29,51 @@ aisearch sync
 aisearch "php-fpm timeout"
 ```
 
+## MCP Server Setup (`memory-mcp`)
+
+The stdio MCP server exposes four tools: `search_sessions`, `get_session_transcript`, `find_by_file_or_folder` and `get_index_status`.
+
+### Claude Code
+
+```bash
+claude mcp add memory-mcp -- env PYTHONPATH=/path/to/memory-mcp/src python3 -m memory_mcp.mcp_server
+```
+
+### Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.memory-mcp]
+command = "python3"
+args = ["-m", "memory_mcp.mcp_server"]
+
+[mcp_servers.memory-mcp.env]
+PYTHONPATH = "/path/to/memory-mcp/src"
+```
+
+### Antigravity (`mcp_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "memory-mcp": {
+      "command": "python3",
+      "args": ["-m", "memory_mcp.mcp_server"],
+      "env": {
+        "PYTHONPATH": "/path/to/memory-mcp/src"
+      }
+    }
+  }
+}
+```
+
+If you installed the package onto your `PATH`, replace `command`/`args`/`env` with `"command": "memory-mcp"` and `"args": []`.
+
 ## Environment Variables
 
 - `MEMORY_MCP_DB`: Override SQLite path (default: `~/.local/share/memory-mcp/memory.sqlite`)
 - `CLAUDE_DIR`: Override Claude Code root (default: `~/.claude`)
+- `CODEX_DIR`: Override Codex root (default: `~/.codex`)
+- `ANTIGRAVITY_DIR`: Override Antigravity root (default: `~/.gemini/antigravity`)
 - `MEMORY_MCP_SYNC_TTL`: Minimum seconds between automatic query-time syncs (default: `15`)
 
 ## Tests

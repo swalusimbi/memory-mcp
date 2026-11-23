@@ -27,6 +27,8 @@ class CliTests(unittest.TestCase):
         self.env = {
             "MEMORY_MCP_DB": str(self.db_path),
             "CLAUDE_DIR": str(self.claude_dir),
+            "CODEX_DIR": str(self.tmp_path / "codex"),
+            "ANTIGRAVITY_DIR": str(self.tmp_path / "antigravity"),
             "MEMORY_MCP_SYNC_TTL": "60",
         }
 

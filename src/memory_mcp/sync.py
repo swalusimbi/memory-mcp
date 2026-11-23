@@ -8,8 +8,12 @@ from typing import Callable
 from memory_mcp.config import Config
 from memory_mcp.db import MemoryDB
 from memory_mcp.models import SyncStats
+from memory_mcp.readers.antigravity import SOURCE_NAME as ANTIGRAVITY_SOURCE
+from memory_mcp.readers.antigravity import sync_antigravity
 from memory_mcp.readers.claude_code import SOURCE_NAME as CLAUDE_CODE_SOURCE
 from memory_mcp.readers.claude_code import sync_claude_code
+from memory_mcp.readers.codex import SOURCE_NAME as CODEX_SOURCE
+from memory_mcp.readers.codex import sync_codex
 
 ReaderFunc = Callable[[MemoryDB, Config, bool], SyncStats]
 
@@ -18,8 +22,18 @@ def _run_claude_code(db: MemoryDB, config: Config, rebuild: bool) -> SyncStats:
     return sync_claude_code(db, config.claude_dir, rebuild=rebuild)
 
 
+def _run_codex(db: MemoryDB, config: Config, rebuild: bool) -> SyncStats:
+    return sync_codex(db, config.codex_dir, rebuild=rebuild)
+
+
+def _run_antigravity(db: MemoryDB, config: Config, rebuild: bool) -> SyncStats:
+    return sync_antigravity(db, config.antigravity_dir, rebuild=rebuild)
+
+
 LOCAL_READERS: dict[str, ReaderFunc] = {
     CLAUDE_CODE_SOURCE: _run_claude_code,
+    CODEX_SOURCE: _run_codex,
+    ANTIGRAVITY_SOURCE: _run_antigravity,
 }
 
 
@@ -39,9 +53,11 @@ def sync_all(
             if now - int(last_sync_raw) < config.sync_ttl_seconds:
                 return []
 
-    selected = list(LOCAL_READERS.keys()) if not sources else [
-        s for s in sources if s in LOCAL_READERS
-    ]
+    selected = (
+        list(LOCAL_READERS.keys())
+        if not sources
+        else [s for s in sources if s in LOCAL_READERS]
+    )
 
     results: list[SyncStats] = []
     for name in selected:

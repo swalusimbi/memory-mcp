@@ -12,6 +12,7 @@ dependencies = []
 
 [project.scripts]
 aisearch = "memory_mcp.cli:main"
+memory-mcp = "memory_mcp.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
