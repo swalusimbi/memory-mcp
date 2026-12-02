@@ -401,6 +401,7 @@ class MemoryDB:
         *,
         replace_messages: bool = False,
         overwrite_title: bool = True,
+        overwrite_cwd: bool = False,
     ) -> int:
         """Idempotently upsert a session plus its messages and touched files."""
         clean_title = redact_secrets(session.title) if session.title else None
@@ -409,6 +410,7 @@ class MemoryDB:
             if overwrite_title
             else "COALESCE(sessions.title, excluded.title)"
         )
+        cwd_sql = "excluded.cwd" if overwrite_cwd else "COALESCE(excluded.cwd, sessions.cwd)"
 
         with self.write_transaction():
             self.conn.execute(
@@ -422,7 +424,7 @@ class MemoryDB:
                     source = excluded.source,
                     external_id = excluded.external_id,
                     title = {title_sql},
-                    cwd = COALESCE(excluded.cwd, sessions.cwd),
+                    cwd = {cwd_sql},
                     git_branch = COALESCE(excluded.git_branch, sessions.git_branch),
                     url = COALESCE(excluded.url, sessions.url),
                     resume_cmd = COALESCE(excluded.resume_cmd, sessions.resume_cmd),
@@ -524,6 +526,16 @@ class MemoryDB:
                 )
 
         return written
+
+    def get_session_files(self, session_key: str) -> list[FileRecord]:
+        """Return every stored (path, action) file record for a session."""
+        return [
+            FileRecord(path=row["path"], action=row["action"])
+            for row in self.conn.execute(
+                "SELECT path, action FROM session_files WHERE session_key = ? ORDER BY path, action",
+                (session_key,),
+            ).fetchall()
+        ]
 
     def delete_session(self, session_key: str) -> None:
         with self.write_transaction():

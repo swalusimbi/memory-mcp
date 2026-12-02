@@ -54,13 +54,20 @@ _SHALLOW_ROOTS = frozenset({"/", "/home", "/mnt", "/tmp", "/var", "/usr", "/etc"
 _SYSTEM_PREFIXES = ("/var/", "/etc/", "/usr/", "/proc/", "/sys/", "/dev/", "/tmp/")
 
 
+# Antigravity's own state: conversation logs (brain), MCP tool definitions it reads
+# to learn its tools (mcp) and its bundled skill docs (builtin). Reads of these are
+# the agent inspecting itself, not work on a project.
+_INTERNAL_SUBDIRS = ("brain", "mcp", "builtin")
+
+
 def _is_internal_antigravity_file(raw_path: str, antigravity_dir: Path) -> bool:
     normalized = raw_path.replace("\\", "/")
     root = str(antigravity_dir).replace("\\", "/").rstrip("/")
-    if normalized.startswith(f"{root}/brain/"):
-        return True
-    if "/.gemini/antigravity/brain/" in normalized:
-        return True
+    for subdir in _INTERNAL_SUBDIRS:
+        if normalized.startswith(f"{root}/{subdir}/"):
+            return True
+        if f"/.gemini/antigravity/{subdir}/" in normalized:
+            return True
     if "/.system_generated/" in normalized:
         return True
     if normalized.startswith("/tmp/"):
@@ -78,8 +85,15 @@ def _derive_fallback_title(text: str, max_len: int = 100) -> str | None:
 
 
 def _infer_cwd(files: list[FileRecord]) -> str | None:
+    """Pick the project folder a session worked in from the files it touched.
+
+    Each distinct (path, action) counts once, so the result is the same whether the
+    files come from one full read of the transcript or from stored rows plus an
+    appended chunk.
+    """
     candidates: list[tuple[str, int]] = []
-    for rec in files:
+    unique = {(rec.path, rec.action): rec for rec in files}
+    for rec in unique.values():
         norm = rec.path.replace("\\", "/")
         if not norm.startswith("/") or norm.startswith(_SYSTEM_PREFIXES):
             continue
@@ -307,12 +321,20 @@ def _ingest_transcript(
     if not messages and not files_touched:
         return 0, current_offset
 
+    session_key = f"{SOURCE_NAME}:{conversation_id}"
+    # An appended chunk only shows the latest turns' files (say, one look at an
+    # unrelated config), so infer the folder from everything the session touched.
+    cwd_basis = (
+        files_touched
+        if replace_messages
+        else [*db.get_session_files(session_key), *files_touched]
+    )
     session = SessionRecord(
-        session_key=f"{SOURCE_NAME}:{conversation_id}",
+        session_key=session_key,
         source=SOURCE_NAME,
         external_id=conversation_id,
         title=fallback_title,
-        cwd=_infer_cwd(files_touched),
+        cwd=_infer_cwd(cwd_basis),
         git_branch=None,
         url=f"conversation://{conversation_id}",
         resume_cmd=None,
@@ -327,5 +349,6 @@ def _ingest_transcript(
         files_touched,
         replace_messages=replace_messages,
         overwrite_title=replace_messages,
+        overwrite_cwd=replace_messages,
     )
     return written, current_offset
