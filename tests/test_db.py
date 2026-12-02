@@ -328,6 +328,28 @@ class MemoryDBTests(unittest.TestCase):
         nov_hits = self.db.search_sessions(month="2025-11")
         self.assertEqual([h.session_key for h in nov_hits], ["claude_code:active_nov"])
 
+    def test_restricts_database_permissions_on_posix(self) -> None:
+        import os
+        import stat
+        import tempfile
+        from pathlib import Path
+
+        if os.name == "nt":
+            self.skipTest("POSIX permissions check only applies on non-Windows")
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "sub" / "memory.sqlite"
+            with MemoryDB(db_path):
+                pass
+            dir_mode = stat.S_IMODE(db_path.parent.stat().st_mode)
+            file_mode = stat.S_IMODE(db_path.stat().st_mode)
+            self.assertEqual(dir_mode, 0o700)
+            self.assertEqual(file_mode, 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
 class TranscriptAgentFeaturesTests(unittest.TestCase):
     """Role outlines, character budgets and around_query matching for agent callers."""
 
