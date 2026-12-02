@@ -5,10 +5,26 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "memory-mcp"
 version = "0.1.0"
-description = "Local-first AI session indexer, CLI searcher and stdio MCP server"
+description = "Local-first AI session history indexer, CLI searcher and stdio MCP server"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = []
+keywords = ["mcp", "sqlite", "fts5", "claude-code", "codex", "antigravity", "chatgpt", "session-search"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.urls]
+Homepage = "https://github.com/swalusimbi/memory-mcp"
+Repository = "https://github.com/swalusimbi/memory-mcp"
+Issues = "https://github.com/swalusimbi/memory-mcp/issues"
 
 [project.scripts]
 aisearch = "memory_mcp.cli:main"
