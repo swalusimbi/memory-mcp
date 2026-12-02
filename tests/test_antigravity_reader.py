@@ -77,7 +77,7 @@ class AntigravityReaderTests(unittest.TestCase):
                         },
                         {
                             "name": "read_file",
-                            "args": {"Path": "/home/revlis/Desktop/notes.txt"},
+                            "args": {"Path": "/home/user/Desktop/notes.txt"},
                         },
                         {
                             "name": "write_file",
@@ -329,6 +329,41 @@ class AntigravityReaderTests(unittest.TestCase):
         assert transcript is not None
         self.assertIsNone(transcript.session.cwd)
         self.assertEqual(transcript.files_touched, [])
+
+    def test_infers_windows_cwd_and_skips_macos_private_tmp(self) -> None:
+        conv_id = "conv-win-001"
+        self._write_conv(
+            conv_id,
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-11-22T08:00:00Z",
+                    "content": "Fix Windows checkout handler",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-22T08:00:10Z",
+                    "content": "Updated checkout.py and tests.",
+                    "tool_calls": [
+                        {"name": "edit_file", "args": {"Path": r"C:\Users\alice\projects\shop\src\checkout.py"}},
+                        {"name": "write_file", "args": {"Path": r"C:\Users\alice\projects\shop\tests\test_checkout.py"}},
+                        {"name": "read_file", "args": {"Path": r"C:\Users\alice\Desktop\notes.txt"}},
+                        {"name": "read_file", "args": {"Path": r"C:\Users\alice\AppData\Local\Temp\scratch.log"}},
+                        {"name": "read_file", "args": {"Path": "/private/tmp/scratch.txt"}},
+                    ],
+                },
+            ],
+        )
+        sync_antigravity(self.db, self.ag_dir)
+        transcript = self.db.get_session_transcript(f"antigravity:{conv_id}")
+        assert transcript is not None
+        self.assertEqual(transcript.session.cwd, "C:/Users/alice/projects/shop")
+        paths = [f["path"] for f in transcript.files_touched]
+        self.assertFalse(any("Temp" in p or "/private/tmp/" in p for p in paths), paths)
 
 
 if __name__ == "__main__":

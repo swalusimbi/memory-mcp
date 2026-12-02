@@ -80,8 +80,9 @@ class ClaudeCodeReaderTests(unittest.TestCase):
     def test_concurrent_sync_does_not_duplicate_appended_turns(self) -> None:
         sync_claude_code(self.db, self.claude_dir)
         self._append_reply("Concurrent append marker reply")
+        # Closed in finally, not addCleanup: cleanups run after tearDown deletes the
+        # temp directory, and Windows cannot delete a SQLite file that is still open.
         other = MemoryDB(self.tmp_path / "memory.sqlite")
-        self.addCleanup(other.close)
 
         # Another process reads the old watermark, then this process indexes the new
         # line before the other one gets the write lock.
@@ -96,7 +97,10 @@ class ClaudeCodeReaderTests(unittest.TestCase):
             return wm
 
         other.get_watermark = stale_then_real  # type: ignore[method-assign]
-        stats = sync_claude_code(other, self.claude_dir)
+        try:
+            stats = sync_claude_code(other, self.claude_dir)
+        finally:
+            other.close()
 
         self.assertEqual(stats.errors, [])
         self.assertEqual(stats.messages_added, 0)
@@ -258,7 +262,7 @@ class ClaudeCodeReaderTests(unittest.TestCase):
                 "timestamp": "2026-11-01T10:01:00Z",
                 "message": {
                     "role": "user",
-                    "content": "Check why the Le Mans crest is missing on Ligue 1 cards",
+                    "content": "Check why the badge icon is missing on team cards",
                 },
             },
             {
@@ -269,21 +273,26 @@ class ClaudeCodeReaderTests(unittest.TestCase):
                 "message": {
                     "role": "assistant",
                     "content": [
-                        {"type": "text", "text": "Updated crest fallback in TeamBadge.tsx."},
+                        {"type": "text", "text": "Updated badge fallback in TeamBadge.tsx."},
                         {
                             "type": "tool_use",
                             "name": "Write",
-                            "input": {"file_path": "/home/revlis/.claude/projects/-mnt-d-work-demo/memory/MEMORY.md"},
+                            "input": {"file_path": "/home/user/.claude/projects/-mnt-d-work-demo/memory/MEMORY.md"},
                         },
                         {
                             "type": "tool_use",
                             "name": "Write",
-                            "input": {"file_path": "/home/revlis/.claude/plans/snappy-plan.md"},
+                            "input": {"file_path": "/home/user/.claude/plans/snappy-plan.md"},
                         },
                         {
                             "type": "tool_use",
                             "name": "Write",
                             "input": {"file_path": "/tmp/claude-1000/scratchpad/debug.sh"},
+                        },
+                        {
+                            "type": "tool_use",
+                            "name": "Write",
+                            "input": {"file_path": "/private/tmp/claude-501/scratchpad/run.sh"},
                         },
                         {
                             "type": "tool_use",
@@ -301,7 +310,7 @@ class ClaudeCodeReaderTests(unittest.TestCase):
         assert transcript is not None
         self.assertEqual(
             transcript.session.title,
-            "Check why the Le Mans crest is missing on Ligue 1 cards",
+            "Check why the badge icon is missing on team cards",
         )
         self.assertEqual(
             transcript.files_touched,

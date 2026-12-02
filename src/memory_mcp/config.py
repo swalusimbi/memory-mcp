@@ -12,6 +12,15 @@ def default_db_path() -> Path:
     if env_db:
         return Path(env_db).expanduser()
 
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        base = (
+            Path(local_app_data).expanduser()
+            if local_app_data
+            else Path.home() / "AppData" / "Local"
+        )
+        return base / "memory-mcp" / "memory.sqlite"
+
     xdg_data = os.environ.get("XDG_DATA_HOME")
     base = Path(xdg_data).expanduser() if xdg_data else Path.home() / ".local" / "share"
     return base / "memory-mcp" / "memory.sqlite"

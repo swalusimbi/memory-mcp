@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
+import posixpath
 import re
 import sqlite3
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from memory_mcp.db import MemoryDB
@@ -50,8 +50,21 @@ _TOOL_ACTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
     "list_dir": ("reference", ("DirectoryPath", "path")),
 }
 
-_SHALLOW_ROOTS = frozenset({"/", "/home", "/mnt", "/tmp", "/var", "/usr", "/etc", "/opt"})
-_SYSTEM_PREFIXES = ("/var/", "/etc/", "/usr/", "/proc/", "/sys/", "/dev/", "/tmp/")
+_SHALLOW_ROOTS = frozenset(
+    {"/", "/home", "/mnt", "/tmp", "/var", "/usr", "/etc", "/opt", "/private", "/Users"}
+)
+_SYSTEM_PREFIXES = (
+    "/var/",
+    "/etc/",
+    "/usr/",
+    "/proc/",
+    "/sys/",
+    "/dev/",
+    "/tmp/",
+    "/private/tmp/",
+    "/private/var/",
+)
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
 
 
 # Antigravity's own state: conversation logs (brain), MCP tool definitions it reads
@@ -70,7 +83,9 @@ def _is_internal_antigravity_file(raw_path: str, antigravity_dir: Path) -> bool:
             return True
     if "/.system_generated/" in normalized:
         return True
-    if normalized.startswith("/tmp/"):
+    if normalized.startswith(("/tmp/", "/private/tmp/")):
+        return True
+    if "/appdata/local/temp/" in normalized.lower():
         return True
     return False
 
@@ -84,6 +99,24 @@ def _derive_fallback_title(text: str, max_len: int = 100) -> str | None:
     return single_line[: max_len - 3].rstrip() + "..."
 
 
+def _is_shallow_root(path_str: str) -> bool:
+    if not path_str or path_str in _SHALLOW_ROOTS:
+        return True
+    parts = [p for p in path_str.split("/") if p]
+    if not parts:
+        return True
+    if parts[0].endswith(":"):
+        # Reject C:/, C:/Users, C:/Users/<name>
+        if len(parts) <= 1:
+            return True
+        if len(parts) <= 3 and parts[1].lower() == "users":
+            return True
+        return False
+    if len(parts) < 3 and parts[0] in ("home", "mnt", "Users"):
+        return True
+    return False
+
+
 def _infer_cwd(files: list[FileRecord]) -> str | None:
     """Pick the project folder a session worked in from the files it touched.
 
@@ -95,21 +128,29 @@ def _infer_cwd(files: list[FileRecord]) -> str | None:
     unique = {(rec.path, rec.action): rec for rec in files}
     for rec in unique.values():
         norm = rec.path.replace("\\", "/")
-        if not norm.startswith("/") or norm.startswith(_SYSTEM_PREFIXES):
+        is_posix_abs = norm.startswith("/")
+        is_win_abs = bool(_WIN_DRIVE_RE.match(norm))
+        if not (is_posix_abs or is_win_abs):
             continue
-        parent = str(Path(norm).parent)
-        if parent and parent not in _SHALLOW_ROOTS:
+        if is_posix_abs and norm.startswith(_SYSTEM_PREFIXES):
+            continue
+        if is_win_abs and "/appdata/local/temp/" in norm.lower():
+            continue
+        parent = str(PurePosixPath(norm).parent)
+        if not _is_shallow_root(parent):
             weight = 3 if rec.action in ("write", "edit") else 1
             candidates.append((parent, weight))
     if not candidates:
         return None
 
-    # Group by top-3 path segments (e.g. /mnt/d/devspace) so an occasional external
-    # read (like a Desktop cheatsheet) does not collapse commonpath to '/'.
+    # Group by top-3 POSIX segments (e.g. /workspace/projects/app) or top-4 Windows
+    # segments (e.g. C:/Users/alice/projects) so an occasional external read does not
+    # collapse commonpath to the root.
     clusters: dict[tuple[str, ...], list[tuple[str, int]]] = {}
     for parent, weight in candidates:
         parts = tuple(p for p in parent.split("/") if p)
-        key = parts[:3] if len(parts) >= 3 else parts
+        depth = 4 if (parts and parts[0].endswith(":")) else 3
+        key = parts[:depth] if len(parts) >= depth else parts
         clusters.setdefault(key, []).append((parent, weight))
 
     best_cluster = max(
@@ -117,13 +158,10 @@ def _infer_cwd(files: list[FileRecord]) -> str | None:
         key=lambda items: (sum(w for _, w in items), len(items)),
     )
     try:
-        common = os.path.commonpath([parent for parent, _ in best_cluster])
+        common = posixpath.commonpath([parent for parent, _ in best_cluster])
     except ValueError:
         return None
-    if common in _SHALLOW_ROOTS:
-        return None
-    parts = [p for p in common.split("/") if p]
-    if len(parts) < 3 and parts[0] in ("home", "mnt", "Users"):
+    if _is_shallow_root(common):
         return None
     return common
 

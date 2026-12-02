@@ -63,9 +63,10 @@ def _format_bytes(num_bytes: int) -> str:
 
 def _display_path(path: str, cwd: str | None) -> str:
     if cwd:
-        prefix = cwd.rstrip("/") + "/"
-        if path.startswith(prefix):
-            return path[len(prefix) :]
+        norm_path = path.replace("\\", "/")
+        prefix = cwd.replace("\\", "/").rstrip("/") + "/"
+        if norm_path.startswith(prefix):
+            return norm_path[len(prefix) :]
     return path
 
 

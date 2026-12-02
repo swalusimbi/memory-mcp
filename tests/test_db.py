@@ -286,10 +286,47 @@ class MemoryDBTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.db.search_sessions(since="2025-07-01", until="2025-06-01")
 
+    def test_spanning_session_matches_middle_month_only_when_messages_exist(self) -> None:
+        oct_ts = 1760486400   # 2025-10-15 UTC
+        nov_ts = 1763164800   # 2025-11-15 UTC
+        dec_ts = 1765756800   # 2025-12-15 UTC
 
-if __name__ == "__main__":
-    unittest.main()
+        # Active in Oct, Nov and Dec
+        self.db.upsert_session(
+            SessionRecord(
+                session_key="claude_code:active_nov",
+                source="claude_code",
+                external_id="active_nov",
+                title="Active across three months",
+                created_at=oct_ts,
+                updated_at=dec_ts,
+            ),
+            [
+                MessageRecord(role="user", content="Oct start", created_at=oct_ts),
+                MessageRecord(role="user", content="Nov progress", created_at=nov_ts),
+                MessageRecord(role="user", content="Dec wrapup", created_at=dec_ts),
+            ],
+            replace_messages=True,
+        )
+        # Started in Oct, idle all of Nov, resumed in Dec
+        self.db.upsert_session(
+            SessionRecord(
+                session_key="claude_code:idle_nov",
+                source="claude_code",
+                external_id="idle_nov",
+                title="Idle during November",
+                created_at=oct_ts,
+                updated_at=dec_ts,
+            ),
+            [
+                MessageRecord(role="user", content="Oct start", created_at=oct_ts),
+                MessageRecord(role="user", content="Dec resume", created_at=dec_ts),
+            ],
+            replace_messages=True,
+        )
 
+        nov_hits = self.db.search_sessions(month="2025-11")
+        self.assertEqual([h.session_key for h in nov_hits], ["claude_code:active_nov"])
 
 class TranscriptAgentFeaturesTests(unittest.TestCase):
     """Role outlines, character budgets and around_query matching for agent callers."""
@@ -303,7 +340,7 @@ class TranscriptAgentFeaturesTests(unittest.TestCase):
                 turns.append(MessageRecord(role="user", content=f"Question {i} about the deploy"))
             else:
                 turns.append(MessageRecord(role="assistant", content=f"Answer {i} " + "x" * 3000))
-        turns[6] = MessageRecord(role="user", content="How do I open the hetzner firewall for port 443?")
+        turns[6] = MessageRecord(role="user", content="How do I open the cloud firewall for port 443?")
         turns[7] = MessageRecord(
             role="assistant",
             content="Long preamble " + "y" * 4000 + " see https://docs.example.com/firewall for the rule syntax",
@@ -371,8 +408,8 @@ class TranscriptAgentFeaturesTests(unittest.TestCase):
         self.assertEqual(head.turns[0].turn_index, 0)
 
     def test_around_query_matches_terms_split_across_turns(self) -> None:
-        # "hetzner" is only in the question and "https" only in the answer
-        hit = self.db.get_session_transcript(self.key, around_query="hetzner https", max_turns=4)
+        # "cloud" is only in the question and "https" only in the answer
+        hit = self.db.get_session_transcript(self.key, around_query="cloud https", max_turns=4)
         assert hit is not None
         self.assertTrue(hit.around_query_matched)
         self.assertIn(hit.matched_turn, (6, 7))
@@ -430,6 +467,32 @@ class TranscriptAgentFeaturesTests(unittest.TestCase):
         payload = capped.to_dict()
         self.assertEqual(payload["total_files_touched"], 30)
         self.assertEqual(len(payload["files_touched"]), 5)
+
+    def test_windows_paths_inside_cwd_are_listed_first(self) -> None:
+        # The outside file sorts first on action (edit before read) and path, so only
+        # backslash-aware folder matching can put the inside file ahead of it.
+        self.db.upsert_session(
+            SessionRecord(
+                session_key="codex:win",
+                source="codex",
+                external_id="win",
+                cwd="C:\\work\\app\\",
+            ),
+            [MessageRecord(role="user", content="windows session")],
+            [
+                FileRecord(path="A:\\other\\outside.py", action="edit"),
+                FileRecord(path="C:\\work\\app\\src\\main.py", action="read"),
+            ],
+            replace_messages=True,
+        )
+        expected = ["C:\\work\\app\\src\\main.py", "A:\\other\\outside.py"]
+
+        hits = self.db.search_sessions(None, source="codex")
+        self.assertEqual(hits[0].files_touched, expected)
+
+        transcript = self.db.get_session_transcript("codex:win")
+        assert transcript is not None
+        self.assertEqual([f["path"] for f in transcript.files_touched], expected)
 
 
 class WriteTransactionTests(unittest.TestCase):

@@ -597,9 +597,11 @@ class MemoryDB:
         if start_ts is not None and end_ts is not None:
             filters.append(
                 "(COALESCE(s.updated_at, s.created_at, 0) BETWEEN ? AND ? "
-                "OR COALESCE(s.created_at, s.updated_at, 0) BETWEEN ? AND ?)"
+                "OR COALESCE(s.created_at, s.updated_at, 0) BETWEEN ? AND ? "
+                "OR EXISTS (SELECT 1 FROM messages m WHERE m.session_key = s.session_key "
+                "AND m.created_at BETWEEN ? AND ?))"
             )
-            filter_params.extend([start_ts, end_ts, start_ts, end_ts])
+            filter_params.extend([start_ts, end_ts, start_ts, end_ts, start_ts, end_ts])
         elif start_ts is not None:
             filters.append("COALESCE(s.updated_at, s.created_at, 0) >= ?")
             filter_params.append(start_ts)
@@ -1012,7 +1014,10 @@ class MemoryDB:
             ORDER BY
                 CASE
                     WHEN s.cwd IS NOT NULL AND s.cwd != ''
-                         AND (sf.path = s.cwd OR sf.path LIKE s.cwd || '/%') THEN 0
+                         AND (
+                             REPLACE(sf.path, '\\', '/') = RTRIM(REPLACE(s.cwd, '\\', '/'), '/')
+                             OR REPLACE(sf.path, '\\', '/') LIKE RTRIM(REPLACE(s.cwd, '\\', '/'), '/') || '/%'
+                         ) THEN 0
                     ELSE 1
                 END,
                 CASE sf.action
@@ -1172,7 +1177,10 @@ class MemoryDB:
             ORDER BY
                 CASE
                     WHEN s.cwd IS NOT NULL AND s.cwd != ''
-                         AND (sf.path = s.cwd OR sf.path LIKE s.cwd || '/%') THEN 0
+                         AND (
+                             REPLACE(sf.path, '\\', '/') = RTRIM(REPLACE(s.cwd, '\\', '/'), '/')
+                             OR REPLACE(sf.path, '\\', '/') LIKE RTRIM(REPLACE(s.cwd, '\\', '/'), '/') || '/%'
+                         ) THEN 0
                     ELSE 1
                 END,
                 CASE sf.action
