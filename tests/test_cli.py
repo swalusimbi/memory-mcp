@@ -103,6 +103,42 @@ class CliTests(unittest.TestCase):
         hits = json.loads(out)
         self.assertEqual(len(hits), 1)
 
+    def test_import_and_list_by_month(self) -> None:
+        export_file = self.tmp_path / "conversations.json"
+        export_file.write_text(
+            json.dumps(
+                [
+                    {
+                        "uuid": "claude-june-1",
+                        "name": "June deployment checklist",
+                        "created_at": "2025-06-15T10:00:00Z",
+                        "updated_at": "2025-06-15T10:05:00Z",
+                        "chat_messages": [
+                            {"sender": "human", "text": "Prepare June deployment checklist"}
+                        ],
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        code, out, err = self._run("import", str(export_file), "--json")
+        self.assertEqual(code, 0, err)
+        imported = json.loads(out)
+        self.assertEqual(imported[0]["source"], "claude_web")
+        self.assertEqual(imported[0]["updated"], 1)
+
+        code, out, err = self._run("list", "--month", "2025-06", "--no-sync", "--json")
+        self.assertEqual(code, 0, err)
+        listed = json.loads(out)
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["url"], "https://claude.ai/chat/claude-june-1")
+
+        # Invalid month returns exit code 1 cleanly
+        code, _, err = self._run("list", "--month", "not-a-date", "--no-sync")
+        self.assertEqual(code, 1)
+        self.assertIn("Invalid date", err)
+
 
 if __name__ == "__main__":
     unittest.main()

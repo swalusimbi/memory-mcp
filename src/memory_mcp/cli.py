@@ -1,4 +1,4 @@
-"""Terminal CLI (`aisearch`) for indexing and searching AI sessions."""
+"""Terminal CLI (`aisearch`) for indexing, importing and searching AI sessions."""
 
 from __future__ import annotations
 
@@ -11,9 +11,11 @@ from typing import Any, Sequence
 
 from memory_mcp.config import Config
 from memory_mcp.db import MemoryDB
+from memory_mcp.importers import VALID_FORMATS, import_export
+from memory_mcp.models import SearchHit
 from memory_mcp.sync import LOCAL_READERS, sync_all
 
-_SUBCOMMANDS = frozenset({"search", "files", "show", "sync", "status"})
+_SUBCOMMANDS = frozenset({"search", "list", "import", "files", "show", "sync", "status"})
 _GLOBAL_VALUE_FLAGS = frozenset({"--db"})
 _GLOBAL_BOOL_FLAGS = frozenset({"--json", "--no-sync"})
 
@@ -88,6 +90,39 @@ def _add_common_flags(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_session_filter_flags(parser: argparse.ArgumentParser, *, default_limit: int) -> None:
+    parser.add_argument("--source", default=None, help="Filter by source name")
+    parser.add_argument("--cwd", default=None, help="Filter by working directory substring")
+    parser.add_argument(
+        "--file",
+        dest="file_filter",
+        default=None,
+        help="Filter by touched file path, filename or extension (e.g. .php)",
+    )
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=None,
+        help="Only include sessions updated within the last N days",
+    )
+    parser.add_argument(
+        "--month",
+        default=None,
+        help="Filter sessions active in a month (YYYY-MM, e.g. 2025-06)",
+    )
+    parser.add_argument(
+        "--since",
+        default=None,
+        help="Start of date range (YYYY, YYYY-MM, YYYY-MM-DD or ISO-8601)",
+    )
+    parser.add_argument(
+        "--until",
+        default=None,
+        help="End of date range (YYYY, YYYY-MM, YYYY-MM-DD or ISO-8601)",
+    )
+    parser.add_argument("--limit", type=int, default=default_limit, help="Maximum results to return")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aisearch",
@@ -110,22 +145,31 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_search = subparsers.add_parser("search", help="Full-text search across sessions")
     p_search.add_argument("query", nargs="+", help="Search query terms")
-    p_search.add_argument("--source", default=None, help="Filter by source name")
-    p_search.add_argument("--cwd", default=None, help="Filter by working directory substring")
-    p_search.add_argument(
-        "--file",
-        dest="file_filter",
-        default=None,
-        help="Filter by touched file path, filename or extension (e.g. .php)",
-    )
-    p_search.add_argument(
-        "--days",
-        type=int,
-        default=None,
-        help="Only include sessions updated within the last N days",
-    )
-    p_search.add_argument("--limit", type=int, default=10, help="Maximum results to return")
+    _add_session_filter_flags(p_search, default_limit=10)
     _add_common_flags(p_search)
+
+    p_list = subparsers.add_parser(
+        "list", help="Browse sessions by month, date range or source without a keyword"
+    )
+    _add_session_filter_flags(p_list, default_limit=20)
+    _add_common_flags(p_list)
+
+    p_import = subparsers.add_parser(
+        "import", help="Import ChatGPT, Claude Web or Gemini Takeout export archives"
+    )
+    p_import.add_argument(
+        "path",
+        type=Path,
+        help="Path to a .zip archive, conversations.json, MyActivity.json/html or directory",
+    )
+    p_import.add_argument(
+        "--format",
+        dest="fmt",
+        choices=VALID_FORMATS,
+        default="auto",
+        help="Export format (default: auto)",
+    )
+    _add_common_flags(p_import)
 
     p_files = subparsers.add_parser(
         "files", help="Find sessions that edited, wrote or read a file or folder"
@@ -179,28 +223,7 @@ def _print_json(payload: Any) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
-def _cmd_search(db: MemoryDB, config: Config, args: argparse.Namespace) -> int:
-    if not args.no_sync:
-        sync_all(db, config, force=False)
-
-    query = " ".join(args.query).strip()
-    hits = db.search_sessions(
-        query,
-        source=args.source,
-        cwd_filter=args.cwd,
-        file_filter=args.file_filter,
-        days_ago=args.days,
-        limit=args.limit,
-    )
-
-    if args.json:
-        _print_json([hit.to_dict() for hit in hits])
-        return 0
-
-    if not hits:
-        print(f"No sessions matched: {query}")
-        return 0
-
+def _print_hits(hits: list[SearchHit], *, snippet_label: str) -> None:
     for idx, hit in enumerate(hits, start=1):
         title = hit.title or "(untitled)"
         print(f"{idx}. [{hit.source}] {title}")
@@ -210,7 +233,7 @@ def _cmd_search(db: MemoryDB, config: Config, args: argparse.Namespace) -> int:
             print(f"   cwd: {hit.cwd}{branch}")
         if hit.snippet:
             clean_snippet = " ".join(hit.snippet.split())
-            print(f"   match: {clean_snippet}")
+            print(f"   {snippet_label}: {clean_snippet}")
         if hit.files_touched:
             shown = ", ".join(_display_path(p, hit.cwd) for p in hit.files_touched[:5])
             extra = f" (+{len(hit.files_touched) - 5} more)" if len(hit.files_touched) > 5 else ""
@@ -221,6 +244,70 @@ def _cmd_search(db: MemoryDB, config: Config, args: argparse.Namespace) -> int:
             print(f"   url: {hit.url}")
         if idx < len(hits):
             print()
+
+
+def _cmd_search_or_list(
+    db: MemoryDB, config: Config, args: argparse.Namespace, *, query: str | None
+) -> int:
+    if not args.no_sync:
+        sync_all(db, config, force=False)
+
+    try:
+        hits = db.search_sessions(
+            query,
+            source=args.source,
+            cwd_filter=args.cwd,
+            file_filter=args.file_filter,
+            days_ago=args.days,
+            since=args.since,
+            until=args.until,
+            month=args.month,
+            limit=args.limit,
+        )
+    except ValueError as exc:
+        if args.json:
+            _print_json({"error": str(exc)})
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        _print_json([hit.to_dict() for hit in hits])
+        return 0
+
+    if not hits:
+        if query:
+            print(f"No sessions matched: {query}")
+        else:
+            print("No sessions matched the given filters.")
+        return 0
+
+    _print_hits(hits, snippet_label="match" if query else "preview")
+    return 0
+
+
+def _cmd_import(db: MemoryDB, args: argparse.Namespace) -> int:
+    try:
+        results = import_export(db, args.path, fmt=args.fmt)
+    except (OSError, ValueError) as exc:
+        if args.json:
+            _print_json({"error": str(exc)})
+        else:
+            print(f"Import failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        _print_json([r.to_dict() for r in results])
+        return 0
+
+    for stats in results:
+        print(
+            f"[{stats.source}] scanned={stats.scanned} updated={stats.updated} "
+            f"skipped={stats.skipped} messages_added={stats.messages_added} "
+            f"errors={len(stats.errors)}"
+        )
+        for err in stats.errors:
+            print(f"  error: {err}", file=sys.stderr)
 
     return 0
 
@@ -377,7 +464,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = Config.from_env(db_path=args.db)
     with MemoryDB(config.db_path) as db:
         if args.command == "search":
-            return _cmd_search(db, config, args)
+            return _cmd_search_or_list(db, config, args, query=" ".join(args.query).strip())
+        if args.command == "list":
+            return _cmd_search_or_list(db, config, args, query=None)
+        if args.command == "import":
+            return _cmd_import(db, args)
         if args.command == "files":
             return _cmd_files(db, config, args)
         if args.command == "show":
