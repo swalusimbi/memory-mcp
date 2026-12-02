@@ -191,6 +191,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_show.add_argument("--offset", type=int, default=None, help="Starting turn offset")
     p_show.add_argument("--tail", action="store_true", help="Show the most recent turns")
     p_show.add_argument(
+        "--role",
+        dest="roles",
+        action="append",
+        choices=["user", "assistant"],
+        default=None,
+        help="Only show turns with this role (repeatable); --role user gives an outline",
+    )
+    p_show.add_argument(
+        "--max-chars",
+        type=int,
+        default=None,
+        help="Cap total turn content, shortening long turns (default: no cap)",
+    )
+    p_show.add_argument(
         "--around",
         dest="around_query",
         default=None,
@@ -361,6 +375,8 @@ def _cmd_show(db: MemoryDB, config: Config, args: argparse.Namespace) -> int:
         offset=args.offset,
         tail=args.tail,
         around_query=args.around_query,
+        roles=args.roles,
+        max_chars=args.max_chars,
     )
     if transcript is None:
         if args.json:
@@ -382,6 +398,8 @@ def _cmd_show(db: MemoryDB, config: Config, args: argparse.Namespace) -> int:
         print(f"resume: {s.resume_cmd}")
     if s.url:
         print(f"url: {s.url}")
+    if transcript.around_query_matched is False:
+        print(f"around: no turn matches '{args.around_query}', showing the default slice")
     print("-" * 60)
 
     for turn in transcript.turns:
@@ -393,6 +411,8 @@ def _cmd_show(db: MemoryDB, config: Config, args: argparse.Namespace) -> int:
         print(turn.content)
         print()
 
+    if transcript.next_offset is not None:
+        print(f"more: --offset {transcript.next_offset}")
     return 0
 
 

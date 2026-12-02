@@ -289,3 +289,169 @@ class MemoryDBTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TranscriptAgentFeaturesTests(unittest.TestCase):
+    """Role outlines, character budgets and around_query matching for agent callers."""
+
+    def setUp(self) -> None:
+        self.db = MemoryDB(":memory:")
+        self.key = "claude_code:debug"
+        turns: list[MessageRecord] = []
+        for i in range(20):
+            if i % 2 == 0:
+                turns.append(MessageRecord(role="user", content=f"Question {i} about the deploy"))
+            else:
+                turns.append(MessageRecord(role="assistant", content=f"Answer {i} " + "x" * 3000))
+        turns[6] = MessageRecord(role="user", content="How do I open the hetzner firewall for port 443?")
+        turns[7] = MessageRecord(
+            role="assistant",
+            content="Long preamble " + "y" * 4000 + " see https://docs.example.com/firewall for the rule syntax",
+        )
+        self.db.upsert_session(
+            SessionRecord(session_key=self.key, source="claude_code", external_id="debug"),
+            turns,
+            replace_messages=True,
+        )
+
+    def tearDown(self) -> None:
+        self.db.close()
+
+    def test_user_outline_then_offset_fetch(self) -> None:
+        outline = self.db.get_session_transcript(self.key, roles=["user"], max_turns=200)
+        assert outline is not None
+        self.assertEqual([t.turn_index for t in outline.turns], list(range(0, 20, 2)))
+        self.assertTrue(all(t.role == "user" for t in outline.turns))
+        self.assertEqual(outline.total_turns, 20)
+        self.assertIsNone(outline.next_offset)
+
+        answer = self.db.get_session_transcript(self.key, offset=6, max_turns=2)
+        assert answer is not None
+        self.assertEqual([t.turn_index for t in answer.turns], [6, 7])
+        self.assertEqual(answer.next_offset, 8)
+
+        # offset is a turn_index, so it lands on the next turn of the requested role
+        user_page = self.db.get_session_transcript(self.key, roles=["user"], offset=7, max_turns=2)
+        assert user_page is not None
+        self.assertEqual([t.turn_index for t in user_page.turns], [8, 10])
+        self.assertEqual(user_page.next_offset, 12)
+
+    def test_max_chars_shortens_long_turns_and_keeps_short_ones(self) -> None:
+        full = self.db.get_session_transcript(self.key, max_turns=20)
+        assert full is not None
+        self.assertGreater(sum(len(t.content) for t in full.turns), 30000)
+        self.assertEqual(full.truncated, {})
+
+        fitted = self.db.get_session_transcript(self.key, max_turns=20, max_chars=12000)
+        assert fitted is not None
+        self.assertEqual(len(fitted.turns), 20)
+        self.assertLessEqual(sum(len(t.content) for t in fitted.turns), 12000)
+        # Short user turns are untouched and every long assistant turn reports its full length
+        for turn in fitted.turns:
+            if turn.role == "user":
+                self.assertNotIn(turn.turn_index, fitted.truncated)
+            else:
+                self.assertIn("chars omitted", turn.content)
+        self.assertEqual(fitted.truncated[7], len(full.turns[7].content))
+        as_dict = fitted.to_dict()
+        self.assertEqual(as_dict["truncated_turns"], 10)
+        self.assertTrue(as_dict["turns"][1]["truncated"])
+        self.assertNotIn("truncated", as_dict["turns"][0])
+
+    def test_tiny_budget_drops_turns_farthest_from_the_anchor(self) -> None:
+        tail = self.db.get_session_transcript(self.key, max_turns=20, tail=True, max_chars=2000)
+        assert tail is not None
+        indices = [t.turn_index for t in tail.turns if t.turn_index is not None]
+        self.assertEqual(indices[-1], 19)
+        self.assertLess(len(indices), 20)
+        self.assertEqual(indices, sorted(indices))
+
+        head = self.db.get_session_transcript(self.key, max_turns=20, max_chars=2000)
+        assert head is not None
+        self.assertEqual(head.turns[0].turn_index, 0)
+
+    def test_around_query_matches_terms_split_across_turns(self) -> None:
+        # "hetzner" is only in the question and "https" only in the answer
+        hit = self.db.get_session_transcript(self.key, around_query="hetzner https", max_turns=4)
+        assert hit is not None
+        self.assertTrue(hit.around_query_matched)
+        self.assertIn(hit.matched_turn, (6, 7))
+        indices = [t.turn_index for t in hit.turns]
+        self.assertEqual(len(indices), 4)
+        self.assertIn(6, indices)
+        self.assertIn(7, indices)
+
+    def test_around_query_prefers_turn_matching_more_terms(self) -> None:
+        hit = self.db.get_session_transcript(
+            self.key, around_query="firewall rule syntax", max_turns=1
+        )
+        assert hit is not None
+        self.assertEqual(hit.matched_turn, 7)
+
+    def test_shortened_matched_turn_keeps_the_matching_text(self) -> None:
+        hit = self.db.get_session_transcript(
+            self.key, around_query="docs.example.com", max_turns=1, max_chars=1000
+        )
+        assert hit is not None
+        self.assertEqual(hit.matched_turn, 7)
+        self.assertIn(7, hit.truncated)
+        self.assertIn("https://docs.example.com/firewall", hit.turns[0].content)
+
+    def test_around_query_without_match_reports_it_and_falls_back(self) -> None:
+        miss = self.db.get_session_transcript(
+            self.key, around_query="kubernetes", max_turns=3, tail=True
+        )
+        assert miss is not None
+        self.assertFalse(miss.around_query_matched)
+        self.assertIsNone(miss.matched_turn)
+        self.assertEqual([t.turn_index for t in miss.turns], [17, 18, 19])
+
+        plain = self.db.get_session_transcript(self.key, max_turns=1)
+        assert plain is not None
+        self.assertIsNone(plain.around_query_matched)
+
+    def test_max_files_caps_returned_files_and_reports_total(self) -> None:
+        files = [FileRecord(path=f"/repo/src/file_{i:02d}.py", action="edit") for i in range(30)]
+        self.db.upsert_session(
+            SessionRecord(
+                session_key=self.key,
+                source="antigravity",
+                external_id="long",
+                cwd="/repo",
+            ),
+            [],
+            files,
+            replace_messages=False,
+        )
+        capped = self.db.get_session_transcript(self.key, max_turns=1, max_files=5)
+        assert capped is not None
+        self.assertEqual(len(capped.files_touched), 5)
+        self.assertEqual(capped.total_files_touched, 30)
+        payload = capped.to_dict()
+        self.assertEqual(payload["total_files_touched"], 30)
+        self.assertEqual(len(payload["files_touched"]), 5)
+
+
+class WriteTransactionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.db = MemoryDB(":memory:")
+
+    def tearDown(self) -> None:
+        self.db.close()
+
+    def test_failure_rolls_back_nested_writes(self) -> None:
+        session = SessionRecord(session_key="codex:t", source="codex", external_id="t")
+        with self.assertRaises(RuntimeError):
+            with self.db.write_transaction():
+                self.db.upsert_session(session, [MessageRecord(role="user", content="hello")])
+                self.db.set_meta("k", "v")
+                raise RuntimeError("boom")
+        self.assertIsNone(self.db.get_session_transcript("codex:t"))
+        self.assertIsNone(self.db.get_meta("k"))
+        self.assertFalse(self.db.conn.in_transaction)
+
+        with self.db.write_transaction():
+            self.db.upsert_session(session, [MessageRecord(role="user", content="hello")])
+        self.assertIsNotNone(self.db.get_session_transcript("codex:t"))
+        self.db.check_fts_integrity()
+        self.assertFalse(self.db.conn.in_transaction)

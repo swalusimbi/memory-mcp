@@ -223,6 +223,48 @@ class McpServerTests(unittest.TestCase):
 
         self.assertTrue(responses[2]["result"]["isError"])
 
+    def test_transcript_roles_budget_and_argument_validation(self) -> None:
+        def call(server: McpServer, args: dict) -> dict:
+            response = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "get_session_transcript", "arguments": args},
+                }
+            )
+            assert response is not None
+            return response["result"]
+
+        with MemoryDB(self.db_path) as db:
+            server = McpServer(db, self.config, auto_sync=True)
+            key = "claude_code:sess-php-001"
+
+            outline = json.loads(call(server, {"session_key": key, "roles": ["user"]})["content"][0]["text"])
+            self.assertEqual({t["role"] for t in outline["turns"]}, {"user"})
+            self.assertIn("next_offset", outline)
+            self.assertIsNone(outline["around_query_matched"])
+
+            missed = json.loads(
+                call(server, {"session_key": key, "around_query": "kubernetes", "max_chars": 1000})[
+                    "content"
+                ][0]["text"]
+            )
+            self.assertFalse(missed["around_query_matched"])
+            self.assertEqual(missed["truncated_turns"], 0)
+
+            bad = call(server, {"session_key": key, "roles": ["system"]})
+            self.assertTrue(bad["isError"])
+            self.assertIn("unknown roles", bad["content"][0]["text"])
+
+            tools = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            assert tools is not None
+            schema = next(
+                t for t in tools["result"]["tools"] if t["name"] == "get_session_transcript"
+            )["inputSchema"]["properties"]
+            self.assertEqual(schema["max_chars"]["default"], 20000)
+            self.assertEqual(schema["roles"]["items"]["enum"], ["user", "assistant"])
+
     def test_subprocess_stdio_roundtrip(self) -> None:
         env = dict(os.environ)
         env["PYTHONPATH"] = str(SRC_DIR)

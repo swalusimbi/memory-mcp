@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from memory_mcp.models import (
     SyncStats,
     WatermarkRecord,
 )
+from memory_mcp.readers._resume import plan_jsonl_resume
 from memory_mcp.readers.claude_code import parse_timestamp
 
 SOURCE_NAME = "antigravity"
@@ -52,13 +54,20 @@ _SHALLOW_ROOTS = frozenset({"/", "/home", "/mnt", "/tmp", "/var", "/usr", "/etc"
 _SYSTEM_PREFIXES = ("/var/", "/etc/", "/usr/", "/proc/", "/sys/", "/dev/", "/tmp/")
 
 
+# Antigravity's own state: conversation logs (brain), MCP tool definitions it reads
+# to learn its tools (mcp) and its bundled skill docs (builtin). Reads of these are
+# the agent inspecting itself, not work on a project.
+_INTERNAL_SUBDIRS = ("brain", "mcp", "builtin")
+
+
 def _is_internal_antigravity_file(raw_path: str, antigravity_dir: Path) -> bool:
     normalized = raw_path.replace("\\", "/")
     root = str(antigravity_dir).replace("\\", "/").rstrip("/")
-    if normalized.startswith(f"{root}/brain/"):
-        return True
-    if "/.gemini/antigravity/brain/" in normalized:
-        return True
+    for subdir in _INTERNAL_SUBDIRS:
+        if normalized.startswith(f"{root}/{subdir}/"):
+            return True
+        if f"/.gemini/antigravity/{subdir}/" in normalized:
+            return True
     if "/.system_generated/" in normalized:
         return True
     if normalized.startswith("/tmp/"):
@@ -76,8 +85,15 @@ def _derive_fallback_title(text: str, max_len: int = 100) -> str | None:
 
 
 def _infer_cwd(files: list[FileRecord]) -> str | None:
+    """Pick the project folder a session worked in from the files it touched.
+
+    Each distinct (path, action) counts once, so the result is the same whether the
+    files come from one full read of the transcript or from stored rows plus an
+    appended chunk.
+    """
     candidates: list[tuple[str, int]] = []
-    for rec in files:
+    unique = {(rec.path, rec.action): rec for rec in files}
+    for rec in unique.values():
         norm = rec.path.replace("\\", "/")
         if not norm.startswith("/") or norm.startswith(_SYSTEM_PREFIXES):
             continue
@@ -174,52 +190,44 @@ def sync_antigravity(
             stats.errors.append(f"stat failed for {path}: {exc}")
             continue
 
-        wm = None if rebuild else db.get_watermark(source_key)
-        if (
-            wm is not None
-            and wm.last_error is None
-            and wm.inode == st.st_ino
-            and wm.file_size == st.st_size
-            and wm.mtime_ns == st.st_mtime_ns
-            and wm.byte_offset == st.st_size
-        ):
+        if not rebuild and plan_jsonl_resume(db.get_watermark(source_key), st) is None:
             stats.skipped += 1
             continue
 
-        if (
-            wm is None
-            or wm.inode != st.st_ino
-            or wm.byte_offset is None
-            or st.st_size < wm.byte_offset
-        ):
-            start_offset = 0
-            replace_messages = True
-        else:
-            start_offset = wm.byte_offset
-            replace_messages = False
-
+        start_offset = 0
         try:
-            written, new_offset = _ingest_transcript(
-                db=db,
-                conversation_id=conversation_id,
-                path=path,
-                antigravity_dir=antigravity_dir,
-                start_offset=start_offset,
-                replace_messages=replace_messages,
-                mtime_sec=int(st.st_mtime),
-            )
-            db.set_watermark(
-                WatermarkRecord(
-                    source_key=source_key,
-                    cursor_type="jsonl_offset",
-                    inode=st.st_ino,
-                    file_size=st.st_size,
-                    mtime_ns=st.st_mtime_ns,
-                    byte_offset=new_offset,
-                    last_error=None,
-                    updated_at=now,
-                )
-            )
+            # Re-check under the write lock: another memory-mcp process (one per agent,
+            # plus the CLI) may have indexed these bytes since the check above, and
+            # appending them again would duplicate turns.
+            with db.write_transaction():
+                st = path.stat()
+                plan = (0, True) if rebuild else plan_jsonl_resume(db.get_watermark(source_key), st)
+                if plan is None:
+                    written, new_offset = 0, st.st_size
+                    start_offset = st.st_size
+                else:
+                    start_offset, replace_messages = plan
+                    written, new_offset = _ingest_transcript(
+                        db=db,
+                        conversation_id=conversation_id,
+                        path=path,
+                        antigravity_dir=antigravity_dir,
+                        start_offset=start_offset,
+                        replace_messages=replace_messages,
+                        mtime_sec=int(st.st_mtime),
+                    )
+                    db.set_watermark(
+                        WatermarkRecord(
+                            source_key=source_key,
+                            cursor_type="jsonl_offset",
+                            inode=st.st_ino,
+                            file_size=st.st_size,
+                            mtime_ns=st.st_mtime_ns,
+                            byte_offset=new_offset,
+                            last_error=None,
+                            updated_at=now,
+                        )
+                    )
             if written > 0 or new_offset != start_offset:
                 stats.updated += 1
                 stats.messages_added += written
@@ -227,18 +235,10 @@ def sync_antigravity(
                 stats.skipped += 1
         except Exception as exc:  # noqa: BLE001
             stats.errors.append(f"{path}: {exc}")
-            db.set_watermark(
-                WatermarkRecord(
-                    source_key=source_key,
-                    cursor_type="jsonl_offset",
-                    inode=st.st_ino,
-                    file_size=st.st_size,
-                    mtime_ns=st.st_mtime_ns,
-                    byte_offset=start_offset,
-                    last_error=str(exc),
-                    updated_at=now,
-                )
-            )
+            try:
+                db.record_sync_error(source_key, "jsonl_offset", str(exc))
+            except sqlite3.Error as db_exc:
+                stats.errors.append(f"{path}: could not record sync error: {db_exc}")
 
     return stats
 
@@ -321,12 +321,20 @@ def _ingest_transcript(
     if not messages and not files_touched:
         return 0, current_offset
 
+    session_key = f"{SOURCE_NAME}:{conversation_id}"
+    # An appended chunk only shows the latest turns' files (say, one look at an
+    # unrelated config), so infer the folder from everything the session touched.
+    cwd_basis = (
+        files_touched
+        if replace_messages
+        else [*db.get_session_files(session_key), *files_touched]
+    )
     session = SessionRecord(
-        session_key=f"{SOURCE_NAME}:{conversation_id}",
+        session_key=session_key,
         source=SOURCE_NAME,
         external_id=conversation_id,
         title=fallback_title,
-        cwd=_infer_cwd(files_touched),
+        cwd=_infer_cwd(cwd_basis),
         git_branch=None,
         url=f"conversation://{conversation_id}",
         resume_cmd=None,
@@ -341,5 +349,6 @@ def _ingest_transcript(
         files_touched,
         replace_messages=replace_messages,
         overwrite_title=replace_messages,
+        overwrite_cwd=replace_messages,
     )
     return written, current_offset

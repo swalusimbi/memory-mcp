@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +19,7 @@ from memory_mcp.models import (
     SyncStats,
     WatermarkRecord,
 )
+from memory_mcp.readers._resume import plan_jsonl_resume
 
 SOURCE_NAME = "claude_code"
 
@@ -186,71 +188,54 @@ def sync_claude_code(db: MemoryDB, claude_dir: Path, *, rebuild: bool = False) -
             stats.errors.append(msg)
             continue
 
-        wm = None if rebuild else db.get_watermark(source_key)
-        if (
-            wm is not None
-            and wm.last_error is None
-            and wm.inode == st.st_ino
-            and wm.file_size == st.st_size
-            and wm.mtime_ns == st.st_mtime_ns
-            and wm.byte_offset == st.st_size
-        ):
+        if not rebuild and plan_jsonl_resume(db.get_watermark(source_key), st) is None:
             stats.skipped += 1
             continue
 
-        if (
-            wm is None
-            or wm.inode != st.st_ino
-            or wm.byte_offset is None
-            or st.st_size < wm.byte_offset
-        ):
-            start_offset = 0
-            replace_messages = True
-        else:
-            start_offset = wm.byte_offset
-            replace_messages = False
-
+        start_offset = 0
         try:
-            written, new_offset = _ingest_file(
-                db=db,
-                path=path,
-                claude_dir=claude_dir,
-                start_offset=start_offset,
-                replace_messages=replace_messages,
-                mtime_sec=int(st.st_mtime),
-            )
-            db.set_watermark(
-                WatermarkRecord(
-                    source_key=source_key,
-                    cursor_type="jsonl_offset",
-                    inode=st.st_ino,
-                    file_size=st.st_size,
-                    mtime_ns=st.st_mtime_ns,
-                    byte_offset=new_offset,
-                    last_error=None,
-                    updated_at=now,
-                )
-            )
+            # Re-check under the write lock: another memory-mcp process (one per agent,
+            # plus the CLI) may have indexed these bytes since the check above, and
+            # appending them again would duplicate turns.
+            with db.write_transaction():
+                st = path.stat()
+                plan = (0, True) if rebuild else plan_jsonl_resume(db.get_watermark(source_key), st)
+                if plan is None:
+                    written, new_offset = 0, st.st_size
+                    start_offset = st.st_size
+                else:
+                    start_offset, replace_messages = plan
+                    written, new_offset = _ingest_file(
+                        db=db,
+                        path=path,
+                        claude_dir=claude_dir,
+                        start_offset=start_offset,
+                        replace_messages=replace_messages,
+                        mtime_sec=int(st.st_mtime),
+                    )
+                    db.set_watermark(
+                        WatermarkRecord(
+                            source_key=source_key,
+                            cursor_type="jsonl_offset",
+                            inode=st.st_ino,
+                            file_size=st.st_size,
+                            mtime_ns=st.st_mtime_ns,
+                            byte_offset=new_offset,
+                            last_error=None,
+                            updated_at=now,
+                        )
+                    )
             if written > 0 or new_offset != start_offset:
                 stats.updated += 1
                 stats.messages_added += written
             else:
                 stats.skipped += 1
         except Exception as exc:  # noqa: BLE001
-            err = f"{path}: {exc}"
-            stats.errors.append(err)
-            db.set_watermark(
-                WatermarkRecord(
-                    source_key=source_key,
-                    cursor_type="jsonl_offset",
-                    inode=st.st_ino,
-                    file_size=st.st_size,
-                    mtime_ns=st.st_mtime_ns,
-                    byte_offset=start_offset,
-                    last_error=str(exc),
-                    updated_at=now,
-                )
-            )
+            stats.errors.append(f"{path}: {exc}")
+            try:
+                db.record_sync_error(source_key, "jsonl_offset", str(exc))
+            except sqlite3.Error as db_exc:
+                stats.errors.append(f"{path}: could not record sync error: {db_exc}")
 
     return stats
 

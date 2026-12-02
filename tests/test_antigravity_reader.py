@@ -197,5 +197,139 @@ class AntigravityReaderTests(unittest.TestCase):
         self.assertEqual(len(self.db.search_sessions("brotli")), 1)
 
 
+    def _project_session(self, conv_id: str) -> Path:
+        return self._write_conv(
+            conv_id,
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-11-22T08:00:00Z",
+                    "content": "Build the importer",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-22T08:00:10Z",
+                    "content": "Wrote the importer and its tests.",
+                    "tool_calls": [
+                        {"name": "write_file", "args": {"Path": "/mnt/d/work/shop/src/importer.py"}},
+                        {"name": "write_file", "args": {"Path": "/mnt/d/work/shop/tests/test_importer.py"}},
+                        {"name": "edit_file", "args": {"Path": "/mnt/d/work/shop/README.md"}},
+                    ],
+                },
+            ],
+        )
+
+    def _append_step(self, path: Path, step_index: int, tool_paths: list[str]) -> None:
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "step_index": step_index,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-02T09:00:00Z",
+                        "content": "Checked a reference file.",
+                        "tool_calls": [
+                            {"name": "view_file", "args": {"AbsolutePath": p}} for p in tool_paths
+                        ],
+                    }
+                )
+                + "\n"
+            )
+
+    def test_appended_chunk_does_not_replace_inferred_cwd(self) -> None:
+        conv_id = "conv-uuid-003"
+        path = self._project_session(conv_id)
+        sync_antigravity(self.db, self.ag_dir)
+
+        # The latest turns only read an unrelated notes file
+        self._append_step(path, 2, ["/home/user/notes/cheatsheet.md", "/home/user/notes/servers.md"])
+        stats = sync_antigravity(self.db, self.ag_dir)
+        self.assertEqual(stats.errors, [])
+
+        transcript = self.db.get_session_transcript(f"antigravity:{conv_id}")
+        assert transcript is not None
+        self.assertEqual(transcript.session.cwd, "/mnt/d/work/shop")
+        self.assertIn(
+            ("/home/user/notes/cheatsheet.md", "read"),
+            {(f["path"], f["action"]) for f in transcript.files_touched},
+        )
+        self.assertEqual(len(self.db.search_sessions(None, cwd_filter="work/shop")), 1)
+
+    def test_skips_antigravity_mcp_and_builtin_files(self) -> None:
+        conv_id = "conv-uuid-004"
+        path = self._project_session(conv_id)
+        self._append_step(
+            path,
+            2,
+            [
+                str(self.ag_dir / "mcp" / "github" / "create_pull_request.json"),
+                "/home/user/.gemini/antigravity/mcp/memory-mcp/search_sessions.json",
+                str(self.ag_dir / "builtin" / "skills" / "guide" / "SKILL.md"),
+            ],
+        )
+        sync_antigravity(self.db, self.ag_dir)
+
+        transcript = self.db.get_session_transcript(f"antigravity:{conv_id}")
+        assert transcript is not None
+        self.assertEqual(transcript.session.cwd, "/mnt/d/work/shop")
+        paths = [f["path"] for f in transcript.files_touched]
+        self.assertFalse(any("/mcp/" in p or "/builtin/" in p for p in paths), paths)
+
+    def test_rebuild_clears_stale_cwd_when_only_internal_files_remain(self) -> None:
+        conv_id = "conv-uuid-005"
+        self._write_conv(
+            conv_id,
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-11-22T08:00:00Z",
+                    "content": "Inspect MCP config only",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-11-22T08:00:05Z",
+                    "content": "Read tool schema.",
+                    "tool_calls": [
+                        {
+                            "name": "read_file",
+                            "args": {
+                                "Path": "/home/user/.gemini/antigravity/mcp/github/create_pull_request.json"
+                            },
+                        }
+                    ],
+                },
+            ],
+        )
+        # Seed a stale cwd left over from before mcp/ filtering
+        from memory_mcp.models import SessionRecord
+
+        self.db.upsert_session(
+            SessionRecord(
+                session_key=f"antigravity:{conv_id}",
+                source="antigravity",
+                external_id=conv_id,
+                cwd="/home/user/.gemini/antigravity/mcp/github",
+                url=f"conversation://{conv_id}",
+            ),
+            [],
+            replace_messages=False,
+        )
+
+        sync_antigravity(self.db, self.ag_dir, rebuild=True)
+        transcript = self.db.get_session_transcript(f"antigravity:{conv_id}")
+        assert transcript is not None
+        self.assertIsNone(transcript.session.cwd)
+        self.assertEqual(transcript.files_touched, [])
+
+
 if __name__ == "__main__":
     unittest.main()

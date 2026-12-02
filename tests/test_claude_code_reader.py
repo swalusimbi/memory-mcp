@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from memory_mcp.db import MemoryDB
+from memory_mcp.models import WatermarkRecord
 from memory_mcp.readers.claude_code import sync_claude_code
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "claude_code"
@@ -62,6 +63,85 @@ class ClaudeCodeReaderTests(unittest.TestCase):
         self.assertEqual(stats2.scanned, 1)
         self.assertEqual(stats2.updated, 0)
         self.assertEqual(stats2.skipped, 1)
+
+    def _append_reply(self, text: str) -> None:
+        jsonl_path = self.claude_dir / "projects" / "-mnt-d-work-php-app" / "sess-php-001.jsonl"
+        line = json.dumps(
+            {
+                "type": "assistant",
+                "sessionId": "sess-php-001",
+                "timestamp": "2026-10-12T09:06:00Z",
+                "message": {"role": "assistant", "content": text},
+            }
+        )
+        with jsonl_path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+    def test_concurrent_sync_does_not_duplicate_appended_turns(self) -> None:
+        sync_claude_code(self.db, self.claude_dir)
+        self._append_reply("Concurrent append marker reply")
+        other = MemoryDB(self.tmp_path / "memory.sqlite")
+        self.addCleanup(other.close)
+
+        # Another process reads the old watermark, then this process indexes the new
+        # line before the other one gets the write lock.
+        real_get = other.get_watermark
+        calls = {"n": 0}
+
+        def stale_then_real(source_key: str) -> WatermarkRecord | None:
+            calls["n"] += 1
+            wm = real_get(source_key)
+            if calls["n"] == 1:
+                sync_claude_code(self.db, self.claude_dir)
+            return wm
+
+        other.get_watermark = stale_then_real  # type: ignore[method-assign]
+        stats = sync_claude_code(other, self.claude_dir)
+
+        self.assertEqual(stats.errors, [])
+        self.assertEqual(stats.messages_added, 0)
+        transcript = self.db.get_session_transcript("claude_code:sess-php-001")
+        assert transcript is not None
+        self.assertEqual(transcript.total_turns, 5)
+        self.db.check_fts_integrity()
+
+    def test_failed_ingest_keeps_cursor_and_retries_without_duplicates(self) -> None:
+        import memory_mcp.readers.claude_code as reader
+
+        sync_claude_code(self.db, self.claude_dir)
+        source_key = next(
+            row["source_key"]
+            for row in self.db.conn.execute("SELECT source_key FROM sync_watermarks").fetchall()
+        )
+        before = self.db.get_watermark(source_key)
+        assert before is not None
+        self._append_reply("Retry marker reply")
+
+        original = reader._ingest_file
+
+        def boom(**kwargs: object) -> tuple[int, int]:
+            raise RuntimeError("disk hiccup")
+
+        reader._ingest_file = boom  # type: ignore[assignment]
+        try:
+            failed = sync_claude_code(self.db, self.claude_dir)
+        finally:
+            reader._ingest_file = original
+        self.assertEqual(len(failed.errors), 1)
+        after_error = self.db.get_watermark(source_key)
+        assert after_error is not None
+        self.assertEqual(after_error.byte_offset, before.byte_offset)
+        self.assertEqual(after_error.last_error, "disk hiccup")
+
+        retried = sync_claude_code(self.db, self.claude_dir)
+        self.assertEqual(retried.errors, [])
+        self.assertEqual(retried.messages_added, 1)
+        transcript = self.db.get_session_transcript("claude_code:sess-php-001")
+        assert transcript is not None
+        self.assertEqual(transcript.total_turns, 5)
+        cleared = self.db.get_watermark(source_key)
+        assert cleared is not None
+        self.assertIsNone(cleared.last_error)
 
     def test_incremental_append_and_partial_trailing_line(self) -> None:
         sync_claude_code(self.db, self.claude_dir)
