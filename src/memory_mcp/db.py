@@ -6,7 +6,8 @@ import calendar
 import re
 import sqlite3
 import time
-from collections.abc import Generator
+from bisect import bisect_left
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -877,8 +878,19 @@ class MemoryDB:
         offset: int | None = None,
         tail: bool = False,
         around_query: str | None = None,
+        roles: Sequence[str] | None = None,
+        max_chars: int | None = None,
+        max_files: int | None = None,
     ) -> TranscriptSlice | None:
-        """Load structured turns for a session with head, tail, offset or keyword slicing."""
+        """Load a slice of a session's turns.
+
+        The slice starts at the best around_query match when there is one, otherwise
+        at the last max_turns turns (tail), at the first turn whose turn_index is at
+        least offset, or at the start of the session. roles restricts turns to the
+        given roles (["user"] gives a compact outline of what was asked). max_chars
+        caps the total content size: turns farthest from the slice's anchor are
+        dropped first, then long turns are shortened to a fair share.
+        """
         srow = self.conn.execute(
             "SELECT * FROM sessions WHERE session_key = ?",
             (session_key,),
@@ -907,73 +919,103 @@ class MemoryDB:
             ).fetchone()[0]
         )
 
-        limit = max(1, max_turns)
-        start_pos = 0
+        role_list = list(dict.fromkeys(r for r in (roles or []) if r))
+        role_sql = ""
+        if role_list:
+            role_sql = f" AND m.role IN ({','.join('?' for _ in role_list)})"
 
-        if around_query:
-            fts_query = build_fts_query(around_query)
-            if fts_query:
-                match_row = self.conn.execute(
-                    """
-                    SELECT m.turn_index
-                    FROM messages_fts
-                    JOIN messages m ON m.id = messages_fts.rowid
-                    WHERE messages_fts MATCH ? AND m.session_key = ?
-                    ORDER BY bm25(messages_fts) ASC
-                    LIMIT 1
-                    """,
-                    (fts_query, session_key),
-                ).fetchone()
-                if match_row is not None:
-                    # Convert matched turn_index to ordinal position within the session
-                    pos_row = self.conn.execute(
-                        """
-                        SELECT COUNT(*) FROM messages
-                        WHERE session_key = ? AND turn_index < ?
-                        """,
-                        (session_key, match_row["turn_index"]),
-                    ).fetchone()
-                    center = int(pos_row[0])
-                    start_pos = max(0, center - (limit // 2))
-        elif tail:
-            start_pos = max(0, total_turns - limit)
-        elif offset is not None:
-            start_pos = max(0, offset)
-
-        msg_rows = self.conn.execute(
-            """
-            SELECT turn_index, role, content, created_at
-            FROM messages
-            WHERE session_key = ?
-            ORDER BY turn_index ASC
-            LIMIT ? OFFSET ?
-            """,
-            (session_key, limit, start_pos),
-        ).fetchall()
-
-        turns = [
-            MessageRecord(
-                role=r["role"],
-                content=r["content"],
-                created_at=r["created_at"],
-                turn_index=r["turn_index"],
-            )
-            for r in msg_rows
+        indices = [
+            int(r[0])
+            for r in self.conn.execute(
+                f"""
+                SELECT m.turn_index FROM messages m
+                WHERE m.session_key = ?{role_sql}
+                ORDER BY m.turn_index ASC
+                """,
+                [session_key, *role_list],
+            ).fetchall()
         ]
+
+        limit = max(1, max_turns)
+        focus_terms = [t[1:-1].replace('""', '"').lower() for t in tokenize_fts_query(around_query or "")]
+        matched_turn = (
+            self._best_matching_turn(session_key, focus_terms, role_sql, role_list)
+            if focus_terms
+            else None
+        )
+
+        if matched_turn is not None:
+            center = bisect_left(indices, matched_turn)
+            start_pos = max(0, min(center - limit // 2, len(indices) - limit))
+        elif tail:
+            start_pos = max(0, len(indices) - limit)
+        elif offset is not None:
+            start_pos = bisect_left(indices, max(0, offset))
+        else:
+            start_pos = 0
+        selected = indices[start_pos : start_pos + limit]
+
+        turns: list[MessageRecord] = []
+        if selected:
+            turns = [
+                MessageRecord(
+                    role=r["role"],
+                    content=r["content"],
+                    created_at=r["created_at"],
+                    turn_index=r["turn_index"],
+                )
+                for r in self.conn.execute(
+                    f"""
+                    SELECT m.turn_index, m.role, m.content, m.created_at
+                    FROM messages m
+                    WHERE m.session_key = ? AND m.turn_index BETWEEN ? AND ?{role_sql}
+                    ORDER BY m.turn_index ASC
+                    """,
+                    [session_key, selected[0], selected[-1], *role_list],
+                ).fetchall()
+            ]
+
+        if matched_turn is not None:
+            anchor = next(
+                (i for i, t in enumerate(turns) if t.turn_index == matched_turn), 0
+            )
+        elif tail:
+            anchor = len(turns) - 1
+        else:
+            anchor = 0
+        turns, truncated = _fit_turns_to_budget(turns, max_chars, anchor, focus_terms)
+
+        next_offset: int | None = None
+        if turns and turns[-1].turn_index is not None:
+            after = bisect_left(indices, turns[-1].turn_index + 1)
+            if after < len(indices):
+                next_offset = indices[after]
 
         file_rows = self.conn.execute(
             """
-            SELECT path, action FROM session_files
-            WHERE session_key = ?
-            ORDER BY CASE action
-                WHEN 'write' THEN 1
-                WHEN 'edit' THEN 2
-                WHEN 'read' THEN 3
-                ELSE 4
-            END, path ASC
+            SELECT sf.path, sf.action
+            FROM session_files sf
+            JOIN sessions s ON s.session_key = sf.session_key
+            WHERE sf.session_key = ?
+            ORDER BY
+                CASE
+                    WHEN s.cwd IS NOT NULL AND s.cwd != ''
+                         AND (sf.path = s.cwd OR sf.path LIKE s.cwd || '/%') THEN 0
+                    ELSE 1
+                END,
+                CASE sf.action
+                    WHEN 'write' THEN 1
+                    WHEN 'edit' THEN 2
+                    WHEN 'read' THEN 3
+                    ELSE 4
+                END,
+                sf.path ASC
             """,
             (session_key,),
         ).fetchall()
+        total_files_touched = len(file_rows)
+        if max_files is not None:
+            file_rows = file_rows[: max(0, max_files)]
         files_touched = [{"path": r["path"], "action": r["action"]} for r in file_rows]
 
         return TranscriptSlice(
@@ -982,7 +1024,47 @@ class MemoryDB:
             start_turn=turns[0].turn_index if turns and turns[0].turn_index is not None else start_pos,
             turns=turns,
             files_touched=files_touched,
+            total_files_touched=total_files_touched,
+            matched_turn=matched_turn,
+            around_query_matched=(matched_turn is not None) if focus_terms else None,
+            next_offset=next_offset,
+            truncated=truncated,
         )
+
+    def _best_matching_turn(
+        self,
+        session_key: str,
+        terms: list[str],
+        role_sql: str,
+        role_params: list[str],
+    ) -> int | None:
+        """Return the turn matching the most query terms, ties broken by BM25.
+
+        Terms are ORed so a match does not need every term in a single turn (a question
+        in one turn and the URL that answered it in the next still finds the question).
+        """
+        or_query = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+        rows = self.conn.execute(
+            f"""
+            SELECT m.turn_index, m.content
+            FROM messages_fts
+            JOIN messages m ON m.id = messages_fts.rowid
+            WHERE messages_fts MATCH ? AND m.session_key = ?{role_sql}
+            ORDER BY bm25(messages_fts) ASC, m.turn_index ASC
+            LIMIT 50
+            """,
+            [or_query, session_key, *role_params],
+        ).fetchall()
+        if not rows:
+            return None
+        best = max(
+            enumerate(rows),
+            key=lambda item: (
+                sum(1 for t in terms if t in str(item[1]["content"]).lower()),
+                -item[0],
+            ),
+        )
+        return int(best[1]["turn_index"])
 
     def get_index_status(self) -> dict[str, Any]:
         """Return per-source counts, DB stats and recorded sync errors."""
@@ -1142,3 +1224,99 @@ def _file_filter_clause(alias: str, fragment: str) -> tuple[str, list[Any]]:
         f"(LOWER({alias}.path) LIKE ? ESCAPE '\\' OR LOWER({alias}.basename) LIKE ? ESCAPE '\\')",
         [f"%{escaped}%", f"%{escaped}%"],
     )
+
+
+# Smallest share of the character budget a turn is cut down to before whole turns are dropped.
+_MIN_TURN_CHARS = 400
+# Room reserved inside a shortened turn for the "[... N chars omitted ...]" markers.
+_MARKER_ALLOWANCE = 80
+
+
+def _fit_turns_to_budget(
+    turns: list[MessageRecord],
+    max_chars: int | None,
+    anchor: int,
+    focus_terms: list[str],
+) -> tuple[list[MessageRecord], dict[int, int]]:
+    """Fit turns into max_chars of content, returning kept turns and {turn_index: full length}.
+
+    Drops the turn farthest from anchor until every remaining turn can keep at least
+    _MIN_TURN_CHARS, then shortens only the longest turns to an equal share so short
+    turns stay whole.
+    """
+    if max_chars is None or not turns:
+        return turns, {}
+    budget = max(max_chars, _MIN_TURN_CHARS)
+
+    lo, hi = 0, len(turns)
+    anchor = min(max(anchor, 0), len(turns) - 1)
+    while hi - lo > 1 and sum(min(len(t.content), _MIN_TURN_CHARS) for t in turns[lo:hi]) > budget:
+        if hi - 1 - anchor >= anchor - lo:
+            hi -= 1
+        else:
+            lo += 1
+    kept = turns[lo:hi]
+
+    lengths = [len(t.content) for t in kept]
+    if sum(lengths) <= budget:
+        return kept, {}
+    cap = _water_fill_cap(lengths, budget)
+
+    fitted: list[MessageRecord] = []
+    truncated: dict[int, int] = {}
+    for turn in kept:
+        if len(turn.content) <= cap:
+            fitted.append(turn)
+            continue
+        fitted.append(
+            MessageRecord(
+                role=turn.role,
+                content=_shorten(turn.content, cap, focus_terms),
+                created_at=turn.created_at,
+                turn_index=turn.turn_index,
+            )
+        )
+        if turn.turn_index is not None:
+            truncated[turn.turn_index] = len(turn.content)
+    return fitted, truncated
+
+
+def _water_fill_cap(lengths: list[int], budget: int) -> int:
+    """Largest per-turn cap c such that sum(min(length, c)) stays within budget."""
+    remaining = budget
+    ordered = sorted(lengths)
+    for i, length in enumerate(ordered):
+        share = remaining // (len(ordered) - i)
+        if length > share:
+            return share
+        remaining -= length
+    return ordered[-1]
+
+
+def _shorten(content: str, cap: int, focus_terms: list[str]) -> str:
+    """Cut content to about cap chars, keeping a window around the first focus term.
+
+    Without a focus term in the text it keeps the head and the tail, where long
+    answers usually state what they will do and what the result or next step is.
+    """
+    keep = max(cap - _MARKER_ALLOWANCE, 1)
+    if len(content) <= keep:
+        return content
+
+    lowered = content.lower()
+    hits = [pos for pos in (lowered.find(t) for t in focus_terms) if pos >= 0]
+    head_len = keep * 2 // 3
+    if hits and min(hits) >= head_len:
+        start = max(0, min(min(hits) - keep // 3, len(content) - keep))
+        end = start + keep
+        parts = []
+        if start > 0:
+            parts.append(f"[... {start} chars omitted ...]\n")
+        parts.append(content[start:end])
+        if end < len(content):
+            parts.append(f"\n[... {len(content) - end} chars omitted ...]")
+        return "".join(parts)
+
+    tail_len = keep - head_len
+    omitted = len(content) - head_len - tail_len
+    return f"{content[:head_len]}\n[... {omitted} chars omitted ...]\n{content[len(content) - tail_len:]}"

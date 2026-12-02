@@ -84,7 +84,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "get_session_transcript",
         "description": (
             "Load structured conversation turns for a specific session_key. "
-            "Use tail=true for recent turns, offset for pagination or around_query to jump to a matching term."
+            "Use tail=true for recent turns, offset (a turn_index) for pagination via next_offset "
+            "or around_query to jump to the turn matching the most terms (check around_query_matched). "
+            "For a long session, first pass roles=['user'] with a large max_turns to get a compact "
+            "outline of what was asked, then fetch the answer with offset=<turn_index> and max_turns=2 or 3. "
+            "Content is capped at max_chars: long turns come back shortened with truncated=true and "
+            "full_chars, so request that turn alone (max_turns=1) with a higher max_chars to read it whole."
         ),
         "inputSchema": {
             "type": "object",
@@ -103,7 +108,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Starting turn offset (0-based).",
+                    "description": "First turn_index to return (0-based). Use next_offset from a previous call to page.",
                 },
                 "tail": {
                     "type": "boolean",
@@ -112,7 +117,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "around_query": {
                     "type": "string",
-                    "description": "Optional search terms to center the returned transcript slice around.",
+                    "description": (
+                        "Optional search terms to center the slice on the turn matching the most of them. "
+                        "When nothing matches, around_query_matched is false and the slice falls back to "
+                        "tail, offset or the start."
+                    ),
+                },
+                "roles": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["user", "assistant"]},
+                    "description": "Only return turns with these roles. ['user'] gives a compact outline.",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 200000,
+                    "default": 20000,
+                    "description": "Approximate cap on total turn content returned.",
                 },
             },
             "required": ["session_key"],
@@ -198,6 +219,24 @@ def _as_optional_int(value: Any, name: str) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"Parameter '{name}' must be an integer")
     return value
+
+
+_TRANSCRIPT_ROLES = frozenset({"user", "assistant"})
+DEFAULT_TRANSCRIPT_MAX_CHARS = 20000
+DEFAULT_TRANSCRIPT_MAX_FILES = 25
+
+
+def _as_optional_roles(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError("Parameter 'roles' must be a list of strings")
+    invalid = sorted(set(value) - _TRANSCRIPT_ROLES)
+    if invalid:
+        raise ValueError(f"Parameter 'roles' has unknown roles: {', '.join(invalid)}")
+    return value or None
 
 
 def _as_optional_str(value: Any, name: str) -> str | None:
@@ -315,6 +354,8 @@ class McpServer:
                 offset = _as_optional_int(args.get("offset"), "offset")
                 tail = bool(args.get("tail", False))
                 around_query = _as_optional_str(args.get("around_query"), "around_query")
+                roles = _as_optional_roles(args.get("roles"))
+                max_chars = _as_optional_int(args.get("max_chars"), "max_chars")
                 self._maybe_sync()
                 transcript = self.db.get_session_transcript(
                     session_key,
@@ -322,6 +363,12 @@ class McpServer:
                     offset=offset,
                     tail=tail,
                     around_query=around_query,
+                    roles=roles,
+                    max_chars=max(
+                        1000,
+                        min(max_chars if max_chars is not None else DEFAULT_TRANSCRIPT_MAX_CHARS, 200000),
+                    ),
+                    max_files=DEFAULT_TRANSCRIPT_MAX_FILES,
                 )
                 if transcript is None:
                     return _tool_text_result(f"Session not found: {session_key}", is_error=True)

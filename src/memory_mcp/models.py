@@ -126,6 +126,14 @@ class TranscriptSlice:
     start_turn: int
     turns: list[MessageRecord]
     files_touched: list[dict[str, str]] = field(default_factory=list)
+    total_files_touched: int | None = None
+    matched_turn: int | None = None
+    # None when no around_query was given, else whether it matched any turn
+    around_query_matched: bool | None = None
+    # turn_index to pass as offset for the next page, or None at the end
+    next_offset: int | None = None
+    # turn_index -> full content length for turns shortened to fit max_chars
+    truncated: dict[int, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -141,17 +149,31 @@ class TranscriptSlice:
             "updated_at": self.session.updated_at,
             "total_turns": self.total_turns,
             "start_turn": self.start_turn,
+            "next_offset": self.next_offset,
+            "matched_turn": self.matched_turn,
+            "around_query_matched": self.around_query_matched,
+            "truncated_turns": len(self.truncated),
+            "total_files_touched": (
+                self.total_files_touched
+                if self.total_files_touched is not None
+                else len(self.files_touched)
+            ),
             "files_touched": self.files_touched,
-            "turns": [
-                {
-                    "turn_index": turn.turn_index,
-                    "role": turn.role,
-                    "content": turn.content,
-                    "created_at": turn.created_at,
-                }
-                for turn in self.turns
-            ],
+            "turns": [self._turn_dict(turn) for turn in self.turns],
         }
+
+    def _turn_dict(self, turn: MessageRecord) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "turn_index": turn.turn_index,
+            "role": turn.role,
+            "content": turn.content,
+            "created_at": turn.created_at,
+        }
+        full_chars = self.truncated.get(turn.turn_index) if turn.turn_index is not None else None
+        if full_chars is not None:
+            data["truncated"] = True
+            data["full_chars"] = full_chars
+        return data
 
 
 @dataclass

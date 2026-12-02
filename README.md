@@ -20,6 +20,7 @@ PYTHONPATH=src python3 -m memory_mcp list --month 2025-06
 PYTHONPATH=src python3 -m memory_mcp import ~/Downloads/chatgpt-export.zip
 PYTHONPATH=src python3 -m memory_mcp files auth.php
 PYTHONPATH=src python3 -m memory_mcp show claude_code:<session-id> --tail
+PYTHONPATH=src python3 -m memory_mcp show claude_code:<session-id> --role user --max-turns 200
 PYTHONPATH=src python3 -m memory_mcp status
 ```
 
