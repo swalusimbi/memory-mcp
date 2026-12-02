@@ -289,3 +289,28 @@ class MemoryDBTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WriteTransactionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.db = MemoryDB(":memory:")
+
+    def tearDown(self) -> None:
+        self.db.close()
+
+    def test_failure_rolls_back_nested_writes(self) -> None:
+        session = SessionRecord(session_key="codex:t", source="codex", external_id="t")
+        with self.assertRaises(RuntimeError):
+            with self.db.write_transaction():
+                self.db.upsert_session(session, [MessageRecord(role="user", content="hello")])
+                self.db.set_meta("k", "v")
+                raise RuntimeError("boom")
+        self.assertIsNone(self.db.get_session_transcript("codex:t"))
+        self.assertIsNone(self.db.get_meta("k"))
+        self.assertFalse(self.db.conn.in_transaction)
+
+        with self.db.write_transaction():
+            self.db.upsert_session(session, [MessageRecord(role="user", content="hello")])
+        self.assertIsNotNone(self.db.get_session_transcript("codex:t"))
+        self.db.check_fts_integrity()
+        self.assertFalse(self.db.conn.in_transaction)

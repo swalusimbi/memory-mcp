@@ -6,6 +6,8 @@ import calendar
 import re
 import sqlite3
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -238,6 +240,7 @@ class MemoryDB:
 
         self.conn = sqlite3.connect(conn_target, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
+        self._tx_depth = 0
         self._configure_pragmas()
         self._migrate()
 
@@ -263,6 +266,33 @@ class MemoryDB:
     def close(self) -> None:
         self.conn.close()
 
+    @contextmanager
+    def write_transaction(self) -> Generator[None, None, None]:
+        """Run the enclosed writes as one transaction holding SQLite's write lock.
+
+        BEGIN IMMEDIATE takes the lock up front, so another process syncing the same
+        database waits (up to busy_timeout) instead of interleaving its writes. Nested
+        calls join the outermost transaction, which commits or rolls back as a whole.
+        """
+        if self._tx_depth > 0:
+            self._tx_depth += 1
+            try:
+                yield
+            finally:
+                self._tx_depth -= 1
+            return
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        self._tx_depth = 1
+        try:
+            yield
+        except BaseException:
+            self._tx_depth = 0
+            self.conn.rollback()
+            raise
+        self._tx_depth = 0
+        self.conn.commit()
+
     def __enter__(self) -> MemoryDB:
         return self
 
@@ -278,7 +308,7 @@ class MemoryDB:
         return str(row["value"]) if row is not None else None
 
     def set_meta(self, key: str, value: str) -> None:
-        with self.conn:
+        with self.write_transaction():
             self.conn.execute(
                 """
                 INSERT INTO meta(key, value) VALUES (?, ?)
@@ -308,7 +338,7 @@ class MemoryDB:
 
     def set_watermark(self, record: WatermarkRecord) -> None:
         updated_at = record.updated_at or int(time.time())
-        with self.conn:
+        with self.write_transaction():
             self.conn.execute(
                 """
                 INSERT INTO sync_watermarks (
@@ -339,6 +369,25 @@ class MemoryDB:
                 ),
             )
 
+    def record_sync_error(self, source_key: str, cursor_type: str, error: str) -> None:
+        """Flag a source as failed while keeping its saved cursor.
+
+        The failed ingest rolled back, so the next sync must resume from the last good
+        cursor. A source with no watermark yet gets one with no cursor, which makes the
+        next sync read it from the start.
+        """
+        with self.write_transaction():
+            self.conn.execute(
+                """
+                INSERT INTO sync_watermarks (source_key, cursor_type, last_error, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(source_key) DO UPDATE SET
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at
+                """,
+                (source_key, cursor_type, error, int(time.time())),
+            )
+
     # ------------------------------------------------------------------
     # Write path
     # ------------------------------------------------------------------
@@ -360,7 +409,7 @@ class MemoryDB:
             else "COALESCE(sessions.title, excluded.title)"
         )
 
-        with self.conn:
+        with self.write_transaction():
             self.conn.execute(
                 f"""
                 INSERT INTO sessions (
@@ -476,7 +525,7 @@ class MemoryDB:
         return written
 
     def delete_session(self, session_key: str) -> None:
-        with self.conn:
+        with self.write_transaction():
             self.conn.execute("DELETE FROM messages WHERE session_key = ?", (session_key,))
             self.conn.execute("DELETE FROM session_files WHERE session_key = ?", (session_key,))
             self.conn.execute("DELETE FROM sessions WHERE session_key = ?", (session_key,))
@@ -1008,8 +1057,11 @@ class MemoryDB:
 
     def check_fts_integrity(self) -> None:
         """Raise sqlite3.DatabaseError if either FTS5 index is out of sync."""
-        self.conn.execute("INSERT INTO messages_fts(messages_fts) VALUES ('integrity-check')")
-        self.conn.execute("INSERT INTO sessions_fts(sessions_fts) VALUES ('integrity-check')")
+        # The check is phrased as an INSERT, so it must run in a closed transaction
+        # rather than leave an implicit one open.
+        with self.write_transaction():
+            self.conn.execute("INSERT INTO messages_fts(messages_fts) VALUES ('integrity-check')")
+            self.conn.execute("INSERT INTO sessions_fts(sessions_fts) VALUES ('integrity-check')")
 
     def _files_for_sessions(
         self, session_keys: list[str], *, max_per_session: int = 10
