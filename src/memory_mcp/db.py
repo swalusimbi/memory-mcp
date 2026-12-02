@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import calendar
+import os
 import re
 import sqlite3
 import time
@@ -233,8 +234,11 @@ class MemoryDB:
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path) if str(db_path) != ":memory:" else None
+        created_parent = False
         if self.db_path is not None:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            if not self.db_path.parent.exists():
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                created_parent = True
             conn_target = str(self.db_path)
         else:
             conn_target = ":memory:"
@@ -244,6 +248,26 @@ class MemoryDB:
         self._tx_depth = 0
         self._configure_pragmas()
         self._migrate()
+        self._restrict_permissions(created_parent=created_parent)
+
+    def _restrict_permissions(self, *, created_parent: bool) -> None:
+        if self.db_path is None or os.name == "nt":
+            return
+        if created_parent:
+            try:
+                os.chmod(self.db_path.parent, 0o700)
+            except OSError:
+                pass
+        for candidate in (
+            self.db_path,
+            self.db_path.with_name(self.db_path.name + "-wal"),
+            self.db_path.with_name(self.db_path.name + "-shm"),
+        ):
+            if candidate.exists():
+                try:
+                    os.chmod(candidate, 0o600)
+                except OSError:
+                    pass
 
     def _configure_pragmas(self) -> None:
         self.conn.execute("PRAGMA foreign_keys = ON")
@@ -597,9 +621,11 @@ class MemoryDB:
         if start_ts is not None and end_ts is not None:
             filters.append(
                 "(COALESCE(s.updated_at, s.created_at, 0) BETWEEN ? AND ? "
-                "OR COALESCE(s.created_at, s.updated_at, 0) BETWEEN ? AND ?)"
+                "OR COALESCE(s.created_at, s.updated_at, 0) BETWEEN ? AND ? "
+                "OR EXISTS (SELECT 1 FROM messages m WHERE m.session_key = s.session_key "
+                "AND m.created_at BETWEEN ? AND ?))"
             )
-            filter_params.extend([start_ts, end_ts, start_ts, end_ts])
+            filter_params.extend([start_ts, end_ts, start_ts, end_ts, start_ts, end_ts])
         elif start_ts is not None:
             filters.append("COALESCE(s.updated_at, s.created_at, 0) >= ?")
             filter_params.append(start_ts)
@@ -1012,7 +1038,10 @@ class MemoryDB:
             ORDER BY
                 CASE
                     WHEN s.cwd IS NOT NULL AND s.cwd != ''
-                         AND (sf.path = s.cwd OR sf.path LIKE s.cwd || '/%') THEN 0
+                         AND (
+                             REPLACE(sf.path, '\\', '/') = RTRIM(REPLACE(s.cwd, '\\', '/'), '/')
+                             OR REPLACE(sf.path, '\\', '/') LIKE RTRIM(REPLACE(s.cwd, '\\', '/'), '/') || '/%'
+                         ) THEN 0
                     ELSE 1
                 END,
                 CASE sf.action
@@ -1172,7 +1201,10 @@ class MemoryDB:
             ORDER BY
                 CASE
                     WHEN s.cwd IS NOT NULL AND s.cwd != ''
-                         AND (sf.path = s.cwd OR sf.path LIKE s.cwd || '/%') THEN 0
+                         AND (
+                             REPLACE(sf.path, '\\', '/') = RTRIM(REPLACE(s.cwd, '\\', '/'), '/')
+                             OR REPLACE(sf.path, '\\', '/') LIKE RTRIM(REPLACE(s.cwd, '\\', '/'), '/') || '/%'
+                         ) THEN 0
                     ELSE 1
                 END,
                 CASE sf.action

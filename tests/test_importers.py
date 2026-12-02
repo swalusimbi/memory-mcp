@@ -145,7 +145,7 @@ class ImporterTests(unittest.TestCase):
         payload = [
             {
                 "uuid": "c1a0-uuid-001",
-                "name": "Hetzner firewall rules",
+                "name": "Server firewall rules",
                 "created_at": "2025-06-20T08:00:00Z",
                 "updated_at": "2025-06-20T08:15:00Z",
                 "chat_messages": [

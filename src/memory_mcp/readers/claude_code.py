@@ -51,7 +51,9 @@ def _is_internal_claude_file(raw_path: str, claude_dir: Path) -> bool:
         return True
     if "/.claude/projects/" in normalized and "/memory/" in normalized:
         return True
-    if normalized.startswith("/tmp/claude-"):
+    if normalized.startswith(("/tmp/claude-", "/private/tmp/claude-")):
+        return True
+    if "/appdata/local/temp/claude-" in normalized.lower():
         return True
     return False
 

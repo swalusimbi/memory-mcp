@@ -50,6 +50,58 @@ class RedactTests(unittest.TestCase):
         code = "def handle_auth(session_timeout=900):\n    return 'src/auth.php'\n"
         self.assertEqual(redact_secrets(code), code)
 
+    def test_redacts_hf_jwt_yaml_json_and_query_tokens(self) -> None:
+        hf_tok = "hf" + "_" + "aBcDeFgHiJkLmNoPqRsTuVwXyZ1234"
+        jwt_tok = (
+            "ey" + "JhbGciOiJIUzI1NiJ9."
+            "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0."
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        )
+        yaml_line = "password: " + "verySecretYamlPass99"
+        json_line = '{"api_key": "' + "json_secret_value_12345" + '"}'
+        url_line = "https://example.com/hook?token=" + "urlQuerySecretToken987654" + "&ok=1"
+
+        scrubbed = redact_secrets(
+            "\n".join([hf_tok, jwt_tok, yaml_line, json_line, url_line])
+        )
+        for secret in (
+            hf_tok,
+            jwt_tok,
+            "verySecretYamlPass99",
+            "json_secret_value_12345",
+            "urlQuerySecretToken987654",
+        ):
+            self.assertNotIn(secret, scrubbed)
+        self.assertIn("password: [REDACTED]", scrubbed)
+        self.assertIn('"api_key": "[REDACTED]"', scrubbed)
+        self.assertIn("?token=[REDACTED]&ok=1", scrubbed)
+
+
+    def test_keeps_type_annotations_on_sensitive_field_names(self) -> None:
+        code = (
+            "def login(username: str, password: Optional[str]) -> bool:\n"
+            "class Settings(BaseModel):\n"
+            "    api_key: SecretStr\n"
+            "    password: constr(min_length=8)\n"
+            "    client_secret: pydantic.SecretStr\n"
+        )
+        self.assertEqual(redact_secrets(code), code)
+
+        # Real values still go: quoted ones always, unquoted ones unless code-shaped
+        secrets = [
+            'password: "Lettersonlysecret"',
+            "db_password: s3cr3t-value!",
+            "password: Passw0rd99",
+            "password: hunterhunter",
+            "api_key: s3cr[et99",
+            "password: abc(def)ghi99",
+        ]
+        scrubbed = redact_secrets("\n".join(secrets))
+        for line in secrets:
+            value = line.split(": ", 1)[1].strip('"')
+            self.assertNotIn(value, scrubbed)
+        self.assertIn('password: "[REDACTED]"', scrubbed)
+
 
 if __name__ == "__main__":
     unittest.main()

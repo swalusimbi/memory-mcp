@@ -298,6 +298,18 @@ class CodexReaderTests(unittest.TestCase):
         self.assertEqual(stats.updated, 1)
         self.assertEqual(len(self.db.search_sessions("cron script")), 1)
 
+    def test_resolves_windows_absolute_and_relative_paths(self) -> None:
+        from memory_mcp.readers.codex import _resolve_file_path
+
+        self.assertEqual(
+            _resolve_file_path(r"C:\Users\alice\repo\src\app.py", r"C:\Users\alice\repo"),
+            r"C:\Users\alice\repo\src\app.py",
+        )
+        self.assertEqual(
+            _resolve_file_path(r"src\app.py", r"C:\Users\alice\repo"),
+            r"C:\Users\alice\repo\src\app.py",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

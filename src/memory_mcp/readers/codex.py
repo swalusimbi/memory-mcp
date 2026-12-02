@@ -10,9 +10,8 @@ import sqlite3
 import tempfile
 import time
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterator
-from urllib.parse import quote
 
 from memory_mcp.db import MemoryDB
 from memory_mcp.models import (
@@ -27,6 +26,7 @@ from memory_mcp.readers.claude_code import parse_timestamp
 SOURCE_NAME = "codex"
 
 _VERSIONED_DB_RE = re.compile(r"^([a-zA-Z0-9_]+?)_(\d+)\.sqlite$")
+_WIN_ABS_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
 _PATCH_FILE_RE = re.compile(
     r"^\*\*\* (Add|Update|Delete) File:\s*(.+?)\s*$", re.MULTILINE
 )
@@ -61,7 +61,7 @@ def find_latest_versioned_db(codex_dir: Path, prefix: str) -> Path | None:
 @contextmanager
 def open_readonly_sqlite(db_path: Path) -> Iterator[sqlite3.Connection]:
     """Open a live SQLite database read-only, falling back to a temp snapshot if WAL-locked."""
-    uri = f"file:{quote(str(db_path), safe='/')}?mode=ro"
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
     conn: sqlite3.Connection | None = None
     tmp_dir: tempfile.TemporaryDirectory[str] | None = None
 
@@ -120,9 +120,11 @@ def _resolve_file_path(raw_path: str, cwd: str | None) -> str:
     cleaned = raw_path.strip()
     if not cleaned:
         return ""
-    if cleaned.startswith("/") or not cwd:
+    if cleaned.startswith("/") or _WIN_ABS_RE.match(cleaned) or not cwd:
         return cleaned
-    return str(Path(cwd) / cleaned)
+    if _WIN_ABS_RE.match(cwd):
+        return str(PureWindowsPath(cwd) / cleaned)
+    return str(PurePosixPath(cwd) / cleaned)
 
 
 def _extract_patch_files(patch_text: str, cwd: str | None) -> list[FileRecord]:
