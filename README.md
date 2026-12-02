@@ -7,7 +7,7 @@ Implemented in Python 3.12+ with zero third-party runtime dependencies.
 ## Supported Sources
 
 - **Local disk (automatic incremental indexing):** Claude Code, Codex CLI/Desktop and Antigravity CLI/Desktop
-- **Web exports & browser sync:** ChatGPT, Claude Web and Gemini Web (Phases 3 & 4)
+- **Web exports (`aisearch import`):** ChatGPT (`conversations.json` / `.zip`), Claude Web (`conversations.json` / `.zip`) and Google Takeout Gemini Apps (`MyActivity.json` / `MyActivity.html` / `.zip`)
 
 ## Quick Start
 
@@ -16,6 +16,8 @@ Run directly with Python 3.12+ (no install required):
 ```bash
 PYTHONPATH=src python3 -m memory_mcp sync
 PYTHONPATH=src python3 -m memory_mcp "php-fpm timeout" --file .php
+PYTHONPATH=src python3 -m memory_mcp list --month 2025-06
+PYTHONPATH=src python3 -m memory_mcp import ~/Downloads/chatgpt-export.zip
 PYTHONPATH=src python3 -m memory_mcp files auth.php
 PYTHONPATH=src python3 -m memory_mcp show claude_code:<session-id> --tail
 PYTHONPATH=src python3 -m memory_mcp status
@@ -27,16 +29,18 @@ Or install both entrypoints (`aisearch` and `memory-mcp`) in editable mode:
 pip install --no-build-isolation -e .
 aisearch sync
 aisearch "php-fpm timeout"
+aisearch list --month 2025-06
+aisearch import ~/Downloads/claude-export.zip
 ```
 
 ## MCP Server Setup (`memory-mcp`)
 
-The stdio MCP server exposes four tools: `search_sessions`, `get_session_transcript`, `find_by_file_or_folder` and `get_index_status`.
+The stdio MCP server exposes four tools: `search_sessions` (supports keyword search and date/month browsing), `get_session_transcript`, `find_by_file_or_folder` and `get_index_status`.
 
 ### Claude Code
 
 ```bash
-claude mcp add memory-mcp -- env PYTHONPATH=/path/to/memory-mcp/src python3 -m memory_mcp.mcp_server
+claude mcp add --scope user memory-mcp -- env PYTHONPATH=/path/to/memory-mcp/src python3 -m memory_mcp.mcp_server
 ```
 
 ### Codex (`~/.codex/config.toml`)
@@ -50,7 +54,7 @@ args = ["-m", "memory_mcp.mcp_server"]
 PYTHONPATH = "/path/to/memory-mcp/src"
 ```
 
-### Antigravity (`mcp_config.json`)
+### Antigravity (`~/.gemini/config/mcp_config.json`)
 
 ```json
 {
@@ -66,7 +70,7 @@ PYTHONPATH = "/path/to/memory-mcp/src"
 }
 ```
 
-If you installed the package onto your `PATH`, replace `command`/`args`/`env` with `"command": "memory-mcp"` and `"args": []`.
+If you installed wrapper scripts in `~/.local/bin`, point `"command"` directly at `/home/<user>/.local/bin/memory-mcp` with `"args": []`.
 
 ## Environment Variables
 

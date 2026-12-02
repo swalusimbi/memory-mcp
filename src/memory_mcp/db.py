@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import calendar
 import re
 import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -173,6 +175,54 @@ def build_fts_query(raw_query: str) -> str | None:
 
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+_YEAR_RE = re.compile(r"^(\d{4})$")
+_MONTH_RE = re.compile(r"^(\d{4})-(\d{1,2})$")
+_DAY_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+
+
+def parse_date_bound(value: str, *, is_end: bool = False) -> int:
+    """Parse YYYY, YYYY-MM, YYYY-MM-DD or ISO-8601 into UTC Unix seconds."""
+    raw = value.strip()
+    if not raw:
+        raise ValueError("Date filter cannot be empty")
+
+    m_year = _YEAR_RE.match(raw)
+    if m_year:
+        year = int(m_year.group(1))
+        if is_end:
+            return int(datetime(year, 12, 31, 23, 59, 59, tzinfo=timezone.utc).timestamp())
+        return int(datetime(year, 1, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+
+    m_month = _MONTH_RE.match(raw)
+    if m_month:
+        year = int(m_month.group(1))
+        month = int(m_month.group(2))
+        if not (1 <= month <= 12):
+            raise ValueError(f"Invalid month in date filter: {value}")
+        if is_end:
+            last_day = calendar.monthrange(year, month)[1]
+            return int(datetime(year, month, last_day, 23, 59, 59, tzinfo=timezone.utc).timestamp())
+        return int(datetime(year, month, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+
+    m_day = _DAY_RE.match(raw)
+    if m_day:
+        year, month, day = int(m_day.group(1)), int(m_day.group(2)), int(m_day.group(3))
+        if is_end:
+            return int(datetime(year, month, day, 23, 59, 59, tzinfo=timezone.utc).timestamp())
+        return int(datetime(year, month, day, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+
+    iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid date '{value}'. Expected YYYY, YYYY-MM, YYYY-MM-DD or ISO-8601."
+        ) from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
 
 
 class MemoryDB:
@@ -437,25 +487,37 @@ class MemoryDB:
 
     def search_sessions(
         self,
-        query: str,
+        query: str | None = None,
         *,
         source: str | None = None,
         cwd_filter: str | None = None,
         file_filter: str | None = None,
         days_ago: int | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        month: str | None = None,
         limit: int = 10,
     ) -> list[SearchHit]:
-        """Ranked BM25 full-text search across messages, titles and working directories.
+        """Ranked BM25 full-text search or date/metadata browse across sessions.
 
-        Multi-term queries match sessions containing all terms across any combination of
-        turns, title or working directory, while ranking same-turn matches highest.
+        When query is provided, multi-term queries match sessions containing all terms
+        across any combination of turns, title or working directory while ranking
+        same-turn matches highest. When query is omitted or empty, matching sessions
+        are returned newest-first.
         """
-        terms = tokenize_fts_query(query)
-        if not terms or limit <= 0:
+        if limit <= 0:
             return []
 
-        and_query = " ".join(terms)
-        or_query = " OR ".join(terms)
+        if month:
+            if not since:
+                since = month
+            if not until:
+                until = month
+
+        start_ts = parse_date_bound(since, is_end=False) if since else None
+        end_ts = parse_date_bound(until, is_end=True) if until else None
+        if start_ts is not None and end_ts is not None and start_ts > end_ts:
+            raise ValueError(f"Date range start '{since}' is after end '{until}'")
 
         filters: list[str] = []
         filter_params: list[Any] = []
@@ -470,6 +532,18 @@ class MemoryDB:
             cutoff = int(time.time()) - days_ago * 86400
             filters.append("COALESCE(s.updated_at, s.created_at, 0) >= ?")
             filter_params.append(cutoff)
+        if start_ts is not None and end_ts is not None:
+            filters.append(
+                "(COALESCE(s.updated_at, s.created_at, 0) BETWEEN ? AND ? "
+                "OR COALESCE(s.created_at, s.updated_at, 0) BETWEEN ? AND ?)"
+            )
+            filter_params.extend([start_ts, end_ts, start_ts, end_ts])
+        elif start_ts is not None:
+            filters.append("COALESCE(s.updated_at, s.created_at, 0) >= ?")
+            filter_params.append(start_ts)
+        elif end_ts is not None:
+            filters.append("COALESCE(s.created_at, s.updated_at, 0) <= ?")
+            filter_params.append(end_ts)
         if file_filter:
             clause, params = _file_filter_clause("sf", file_filter)
             filters.append(
@@ -477,6 +551,58 @@ class MemoryDB:
             )
             filter_params.extend(params)
 
+        # Browse mode when no query string is supplied
+        if query is None or not query.strip():
+            where_browse = f"WHERE {' AND '.join(filters)}" if filters else ""
+            rows = self.conn.execute(
+                f"""
+                SELECT
+                    s.session_key,
+                    s.source,
+                    s.external_id,
+                    s.title,
+                    s.cwd,
+                    s.git_branch,
+                    s.url,
+                    s.resume_cmd,
+                    s.created_at,
+                    s.updated_at
+                FROM sessions s
+                {where_browse}
+                ORDER BY COALESCE(s.updated_at, s.created_at, 0) DESC, s.id DESC
+                LIMIT ?
+                """,
+                [*filter_params, limit],
+            ).fetchall()
+            session_keys = [row["session_key"] for row in rows]
+            files_map = self._files_for_sessions(session_keys, max_per_session=10)
+            previews_map = self._first_turn_previews(session_keys, max_len=160)
+            return [
+                SearchHit(
+                    session_key=row["session_key"],
+                    source=row["source"],
+                    external_id=row["external_id"],
+                    title=row["title"],
+                    cwd=row["cwd"],
+                    git_branch=row["git_branch"],
+                    url=row["url"],
+                    resume_cmd=row["resume_cmd"],
+                    created_at=row["created_at"],
+                    updated_at=row["updated_at"],
+                    score=0.0,
+                    snippet=previews_map.get(row["session_key"], ""),
+                    matched_turn=None,
+                    files_touched=files_map.get(row["session_key"], []),
+                )
+                for row in rows
+            ]
+
+        terms = tokenize_fts_query(query)
+        if not terms:
+            return []
+
+        and_query = " ".join(terms)
+        or_query = " OR ".join(terms)
         where_sql = f" AND {' AND '.join(filters)}" if filters else ""
         candidate_limit = max(limit * 8, 50)
 
@@ -921,6 +1047,34 @@ class MemoryDB:
             if path not in bucket and len(bucket) < max_per_session:
                 bucket.append(path)
         return result
+
+    def _first_turn_previews(
+        self, session_keys: list[str], *, max_len: int = 160
+    ) -> dict[str, str]:
+        if not session_keys:
+            return {}
+        placeholders = ",".join("?" for _ in session_keys)
+        rows = self.conn.execute(
+            f"""
+            SELECT m.session_key, m.content
+            FROM messages m
+            WHERE m.session_key IN ({placeholders})
+              AND m.turn_index = (
+                  SELECT MIN(m2.turn_index)
+                  FROM messages m2
+                  WHERE m2.session_key = m.session_key
+              )
+            """,
+            session_keys,
+        ).fetchall()
+
+        previews: dict[str, str] = {}
+        for row in rows:
+            single = " ".join(str(row["content"] or "").split())
+            if len(single) > max_len:
+                single = single[: max_len - 3].rstrip() + "..."
+            previews[row["session_key"]] = single
+        return previews
 
 
 def _file_filter_clause(alias: str, fragment: str) -> tuple[str, list[Any]]:

@@ -171,6 +171,58 @@ class McpServerTests(unittest.TestCase):
         # 10: malformed JSON returns -32700
         self.assertEqual(responses[9]["error"]["code"], -32700)
 
+    def test_search_sessions_month_browse_without_query(self) -> None:
+        requests = [
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_sessions",
+                        "arguments": {"month": "2026-10"},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_sessions",
+                        "arguments": {"month": "2025-06"},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_sessions",
+                        "arguments": {"month": "bad-month"},
+                    },
+                }
+            ),
+        ]
+        in_buf = io.StringIO("\n".join(requests) + "\n")
+        out_buf = io.StringIO()
+        with MemoryDB(self.db_path) as db:
+            server = McpServer(db, self.config, auto_sync=True)
+            server.serve_stdio(in_buf, out_buf)
+
+        responses = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+        oct_res = json.loads(responses[0]["result"]["content"][0]["text"])
+        self.assertEqual(oct_res["count"], 1)
+        self.assertEqual(oct_res["results"][0]["session_key"], "claude_code:sess-php-001")
+
+        june_res = json.loads(responses[1]["result"]["content"][0]["text"])
+        self.assertEqual(june_res["count"], 0)
+
+        self.assertTrue(responses[2]["result"]["isError"])
+
     def test_subprocess_stdio_roundtrip(self) -> None:
         env = dict(os.environ)
         env["PYTHONPATH"] = str(SRC_DIR)

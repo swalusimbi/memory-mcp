@@ -243,6 +243,49 @@ class MemoryDBTests(unittest.TestCase):
         hits = self.db.search_sessions("nginx keepalive")
         self.assertEqual([h.session_key for h in hits], ["claude_code:same", "claude_code:split"])
 
+    def test_date_range_and_month_browsing_without_query(self) -> None:
+        # 2025-05-15, 2025-06-12, 2025-07-05 UTC
+        may_ts = 1747267200
+        june_ts = 1749686400
+        july_ts = 1751673600
+
+        for key, ts, title, url in (
+            ("chatgpt_web:may", may_ts, "May chat", "https://chatgpt.com/c/may"),
+            ("chatgpt_web:jun", june_ts, "June chat", "https://chatgpt.com/c/jun"),
+            ("claude_web:jul", july_ts, "July chat", "https://claude.ai/chat/jul"),
+        ):
+            src, ext_id = key.split(":", 1)
+            self.db.upsert_session(
+                SessionRecord(
+                    session_key=key,
+                    source=src,
+                    external_id=ext_id,
+                    title=title,
+                    url=url,
+                    created_at=ts,
+                    updated_at=ts,
+                ),
+                [MessageRecord(role="user", content=f"Content for {title}")],
+                replace_messages=True,
+            )
+
+        june_only = self.db.search_sessions(month="2025-06")
+        self.assertEqual([h.session_key for h in june_only], ["chatgpt_web:jun"])
+        self.assertEqual(june_only[0].url, "https://chatgpt.com/c/jun")
+        self.assertIn("Content for June chat", june_only[0].snippet)
+
+        range_hits = self.db.search_sessions(since="2025-06-01", until="2025-07-31")
+        self.assertEqual(
+            [h.session_key for h in range_hits],
+            ["claude_web:jul", "chatgpt_web:jun"],
+        )
+
+        with self.assertRaises(ValueError):
+            self.db.search_sessions(month="2025-13")
+
+        with self.assertRaises(ValueError):
+            self.db.search_sessions(since="2025-07-01", until="2025-06-01")
+
 
 if __name__ == "__main__":
     unittest.main()

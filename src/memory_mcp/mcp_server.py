@@ -27,15 +27,17 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "search_sessions",
         "description": (
-            "Search past AI coding and chat sessions using ranked SQLite FTS5 full-text search. "
-            "Returns matching sessions with title, date, snippet, cwd, touched files, url and resume_cmd."
+            "Search or browse past AI coding and chat sessions. "
+            "Provide query for ranked SQLite FTS5 full-text search, or omit query and pass "
+            "date/metadata filters (month, since, until, source, cwd_filter, file_filter, days_ago) "
+            "to list matching sessions newest-first with title, date, snippet, cwd, files, url and resume_cmd."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search terms or quoted phrases to match across session turns and titles.",
+                    "description": "Optional search terms or quoted phrases to match across session turns and titles.",
                 },
                 "source": {
                     "type": "string",
@@ -54,15 +56,27 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "minimum": 0,
                     "description": "Only return sessions updated within the last N days.",
                 },
+                "month": {
+                    "type": "string",
+                    "description": "Filter sessions active in a specific month (YYYY-MM, e.g. 2025-06).",
+                },
+                "since": {
+                    "type": "string",
+                    "description": "Start of date range (YYYY, YYYY-MM, YYYY-MM-DD or ISO-8601).",
+                },
+                "until": {
+                    "type": "string",
+                    "description": "End of date range (YYYY, YYYY-MM, YYYY-MM-DD or ISO-8601).",
+                },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 50,
+                    "maximum": 100,
                     "default": 10,
                     "description": "Maximum number of sessions to return.",
                 },
             },
-            "required": ["query"],
+            "required": [],
             "additionalProperties": False,
         },
     },
@@ -275,8 +289,6 @@ class McpServer:
         try:
             if name == "search_sessions":
                 query = _as_optional_str(args.get("query"), "query")
-                if not query:
-                    return _tool_text_result("Parameter 'query' is required", is_error=True)
                 limit = _as_optional_int(args.get("limit"), "limit")
                 days_ago = _as_optional_int(args.get("days_ago"), "days_ago")
                 self._maybe_sync()
@@ -286,7 +298,10 @@ class McpServer:
                     cwd_filter=_as_optional_str(args.get("cwd_filter"), "cwd_filter"),
                     file_filter=_as_optional_str(args.get("file_filter"), "file_filter"),
                     days_ago=days_ago,
-                    limit=max(1, min(limit if limit is not None else 10, 50)),
+                    since=_as_optional_str(args.get("since"), "since"),
+                    until=_as_optional_str(args.get("until"), "until"),
+                    month=_as_optional_str(args.get("month"), "month"),
+                    limit=max(1, min(limit if limit is not None else 10, 100)),
                 )
                 return _tool_text_result(
                     {"count": len(hits), "results": [h.to_dict() for h in hits]}
